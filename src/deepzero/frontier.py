@@ -28,6 +28,10 @@ _NOISE_PATH_RE = re.compile(
     r"/(?:login|signin|sign-in|signup|sign-up|register|logout|privacy-policy|terms-of-service|cookie-policy)(?:/|$)",
     re.IGNORECASE,
 )
+_SHARE_TRAP_RE = re.compile(
+    r"(?:^https?://(?:www\.)?(?:twitter\.com/intent|x\.com/intent|linkedin\.com/sharearticle|facebook\.com/sharer|pinterest\.com/pin/create|reddit\.com/submit|t\.me/share|api\.whatsapp\.com/send|wa\.me/)|typeform\.com/to/)",
+    re.IGNORECASE,
+)
 _WIKI_NOISE_ACTIONS = {"info", "edit", "history", "raw", "submit", "veaction"}
 
 
@@ -57,7 +61,9 @@ def _has_repeating_segments(path: str) -> bool:
 
 
 def is_trap_url(url: str) -> bool:
-    """Return True if URL looks like a crawler trap (date loop, query bloat, wiki meta, repeating path)."""
+    """Return True if URL looks like a crawler trap (date loop, share intent, query bloat, wiki meta, repeating path)."""
+    if _SHARE_TRAP_RE.search(url):
+        return True
     parsed = urlparse(url)
     if _DATE_PATH_RE.search(parsed.path):
         return True

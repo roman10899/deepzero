@@ -118,3 +118,26 @@ async def test_search_seeds_skips_stale_tiny_cache_and_honors_bypass(tmp_path) -
 def test_extractor_system_prompt_enforces_honesty_on_missing_target() -> None:
     assert "SPECIFIC request" in SYSTEM_PROMPT
     assert "NOT present" in SYSTEM_PROMPT
+
+
+def test_frontier_blocks_share_intents_and_form_traps() -> None:
+    from deepzero.frontier import is_trap_url
+
+    assert is_trap_url("https://twitter.com/intent/tweet?text=hello") is True
+    assert is_trap_url("https://x.com/intent/post?text=hello") is True
+    assert is_trap_url("https://www.linkedin.com/shareArticle?mini=true&url=https://example.com") is True
+    assert is_trap_url("https://www.facebook.com/sharer/sharer.php?u=https://example.com") is True
+    assert is_trap_url("https://collegeadvisor.typeform.com/to/G7kq0B") is True
+    assert is_trap_url("https://docs.python.org/3/library/asyncio.html") is False
+
+
+def test_chat_repl_handles_slash_stop_and_unknown_command() -> None:
+    from typer.testing import CliRunner
+    from deepzero.cli import app
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["chat", "--no-llm"], input="/bogus\n/stop\n")
+    assert res.exit_code == 0, res.output
+    assert "Unknown command:" in res.output
+    assert "Searching seed URLs" not in res.output
+    assert "Bye." in res.output

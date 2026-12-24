@@ -459,16 +459,17 @@ def deep_preset_cmd(
     _execute_search(
         query=query,
         mode=mode,
-        depth=3,
-        max_pages=15,
-        timeout_sec=timeout_sec,
+        depth=4,
+        max_pages=20,
+        max_pages_per_domain=4,
+        timeout_sec=max(timeout_sec, 75.0),
         seed_url=seed_url,
         json_output=json_output,
         no_llm=no_llm,
         keep_ollama=keep_ollama,
         allow_early_stop=False,
         bypass_search_cache=True,
-        max_seeds=16,
+        max_seeds=18,
     )
 
 
@@ -691,7 +692,7 @@ def chat_cmd(
                 continue
 
             lower = raw.lower()
-            if lower in {"exit", "quit", "q"}:
+            if lower in {"exit", "quit", "q", "/exit", "/quit", "/stop"}:
                 break
             if lower == "/help":
                 _print_chat_help(console)
@@ -734,6 +735,7 @@ def chat_cmd(
             run_query = raw
             run_depth = depth
             run_pages = max_pages
+            run_per_domain = 4
             run_timeout: float | None = 45.0
             run_no_llm = not llm_enabled
             run_early_stop = True
@@ -744,16 +746,21 @@ def chat_cmd(
                 run_query = raw[6:].strip()
                 run_depth = 1
                 run_pages = 6
+                run_per_domain = 3
                 run_timeout = 25.0
                 run_no_llm = True
             elif lower.startswith("/deep "):
                 run_query = raw[6:].strip()
-                run_depth = 3
-                run_pages = 15
-                run_timeout = 60.0
+                run_depth = 4
+                run_pages = 20
+                run_per_domain = 4
+                run_timeout = 75.0
                 run_early_stop = False
                 run_bypass_search = True
-                run_max_seeds = 16
+                run_max_seeds = 18
+            elif lower.startswith("/"):
+                console.print(f"[yellow]Unknown command:[/yellow] {escape(raw.split()[0])}. Type [cyan]/help[/cyan].")
+                continue
 
             if not run_query:
                 continue
@@ -763,6 +770,7 @@ def chat_cmd(
                 mode=active_mode,
                 max_depth=run_depth,
                 max_pages=run_pages,
+                max_pages_per_domain=run_per_domain,
                 timeout_sec=run_timeout,
                 llm_model=model,
                 llm_base_url=base_url,

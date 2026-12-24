@@ -328,6 +328,7 @@ class HybridFetcher:
         self._browser: Any = None
         self._browser_lock = asyncio.Lock()
         self._se_backoff_until: float = 0.0
+        self._dead_origins: dict[str, float] = {}
 
     def _get_session(self) -> AsyncSession:
         if self._session is None:
@@ -527,6 +528,11 @@ class HybridFetcher:
         redirects = 0
         retried_transient = False
 
+        origin = url_origin(current_url)
+        dead_until = self._dead_origins.get(origin, 0.0)
+        if dead_until > time.monotonic():
+            return 0, current_url, "", "origin_timeout_cached"
+
         while True:
             allowed, reason = await validate_crawl_url(current_url, allowed_origins=self.allowed_origins)
             if not allowed:
@@ -551,6 +557,9 @@ class HybridFetcher:
                     allow_redirects=False,
                 )
             except Exception as exc:
+                msg = str(exc)
+                if "timed out" in msg.lower() and "connection" in msg.lower():
+                    self._dead_origins[url_origin(current_url)] = time.monotonic() + 300.0
                 return 0, current_url, "", f"http_error: {exc}"
 
             status = int(resp.status_code)
@@ -624,7 +633,19 @@ class HybridFetcher:
 
             await page.route("**/*", _route_guard)
             await page.goto(url, wait_until="domcontentloaded", timeout=self.browser_timeout_ms)
-            await page.wait_for_timeout(500)
+            await page.wait_for_timeout(400)
+            # Adaptive lazy-content scroll: up to 3 fast steps, stop immediately if height plateaus.
+            try:
+                prev_height = int(await page.evaluate("document.body ? document.body.scrollHeight : 0"))
+                for _ in range(3):
+                    await page.evaluate("window.scrollTo(0, document.body ? document.body.scrollHeight : 0)")
+                    await page.wait_for_timeout(250)
+                    new_height = int(await page.evaluate("document.body ? document.body.scrollHeight : 0"))
+                    if new_height <= prev_height:
+                        break
+                    prev_height = new_height
+            except Exception:
+                pass
             html = await page.content()
             return html[:MAX_HTML_BYTES], None
         except Exception as exc:
