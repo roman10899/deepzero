@@ -1,6 +1,6 @@
 [project]
 name = "deepzero"
-version = "0.4.0"
+version = "0.5.0"
 description = "Ultra-token-efficient deep web navigator with zero-LLM local routing and single-shot grounded extraction."
 requires-python = ">=3.11"
 dependencies = [
@@ -23,6 +23,7 @@ dependencies = [
 
 [project.scripts]
 deepzero = "deepzero.cli:main"
+dz = "deepzero.cli:main"
 deepzero-mcp = "deepzero.mcp_server:main"
 
 [dependency-groups]

@@ -1,8 +1,6 @@
-"""Security, anti-injection, SSRF, dedup, and Web UI smoke tests."""
+"""Security, anti-injection, SSRF, and dedup tests."""
 
 from __future__ import annotations
-
-from starlette.testclient import TestClient
 
 from deepzero.extractor import format_chunks_prompt, select_and_cap_chunks
 from deepzero.fetcher import extract_clean_text
@@ -14,7 +12,6 @@ from deepzero.security import (
     strip_invisible_unicode,
     validate_crawl_url,
 )
-from deepzero.webapp import create_app
 
 
 def test_is_safe_ip_blocks_private_loopback_metadata_and_mapped_ipv6() -> None:
@@ -132,26 +129,6 @@ def test_near_duplicate_chunk_dedup_saves_tokens() -> None:
     assert len(selected) == 2
     assert selected[0].url == "https://example.com/page"
     assert selected[1].url == "https://other.example.com/doc"
-
-
-def test_webapp_endpoints_render_cleanly() -> None:
-    app = create_app()
-    client = TestClient(app)
-    r_home = client.get("/")
-    assert r_home.status_code == 200
-    assert "DeepZero" in r_home.text
-    assert "Shutdown All" in r_home.text
-    assert "Copy Markdown" in r_home.text
-    assert "isSafeHttpUrl" in r_home.text
-
-    r_status = client.get("/api/status")
-    assert r_status.status_code == 200
-    data = r_status.json()
-    assert "ollama_up" in data
-    assert "cache_size_mb" in data
-
-    r_bad = client.post("/api/search", json={"query": ""})
-    assert r_bad.status_code == 400
 
 
 def test_russian_quote_normalization_and_hidden_link_stripping() -> None:

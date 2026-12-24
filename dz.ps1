@@ -10,15 +10,11 @@ $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
 Push-Location $ProjectDir
 try {
     if (-not $ArgsList -or $ArgsList.Count -eq 0) {
-        uv run deepzero up
+        uv run dz chat
     } elseif ($ArgsList[0] -in @("stop", "down", "kill")) {
-        uv run deepzero down --force-ollama
-    } elseif ($ArgsList[0] -in @("up", "start", "ui", "web")) {
-        uv run deepzero up @($ArgsList | Select-Object -Skip 1)
-    } elseif ($ArgsList[0] -in @("status", "chat", "doctor", "cache", "search", "history", "eval")) {
-        uv run deepzero @ArgsList
+        uv run dz down --force-ollama
     } else {
-        uv run deepzero search @ArgsList
+        uv run dz @ArgsList
     }
 } finally {
     Pop-Location
