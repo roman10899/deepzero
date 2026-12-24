@@ -113,15 +113,26 @@ def has_cyrillic(text: str) -> bool:
     return bool(_CYRILLIC_RE.search(text))
 
 
-def is_html_url(url: str) -> bool:
-    """Return True if URL uses http(s), is not a DDG ad link, and is not a binary asset."""
+_PDF_INTENT_RE = re.compile(r"(?:\bpdf\b|filetype\s*:\s*pdf|\bпдф\b)", re.IGNORECASE)
+
+
+def query_requests_pdf(query: str) -> bool:
+    """Return True when the user explicitly asked for PDF documents."""
+    return bool(_PDF_INTENT_RE.search(query))
+
+
+def is_html_url(url: str, allow_pdf: bool = False) -> bool:
+    """Return True if URL uses http(s), is not a DDG ad link, and is not a disallowed binary asset."""
     raw = url.strip()
     parsed = urlparse(raw)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return False
     if "duckduckgo.com" in parsed.netloc.lower() and parsed.path.startswith("/y.js"):
         return False
-    return not parsed.path.lower().endswith(NON_HTML_EXTENSIONS)
+    path_lower = parsed.path.lower()
+    if allow_pdf and path_lower.endswith(".pdf"):
+        return True
+    return not path_lower.endswith(NON_HTML_EXTENSIONS)
 
 
 def _is_wiki_meta_url(url: str) -> bool:
@@ -150,12 +161,12 @@ def _simplify_query(query: str, max_terms: int = 4) -> str:
     return " ".join(deduped)
 
 
-def _dedupe_filter(urls: list[str], max_results: int) -> list[str]:
+def _dedupe_filter(urls: list[str], max_results: int, allow_pdf: bool = False) -> list[str]:
     seen: set[str] = set()
     cleaned: list[str] = []
     for raw in urls:
         url = raw.strip()
-        if not url or not is_html_url(url) or _is_wiki_meta_url(url):
+        if not url or not is_html_url(url, allow_pdf=allow_pdf) or _is_wiki_meta_url(url):
             continue
         norm = normalize_url(url)
         if norm in seen:
@@ -603,25 +614,28 @@ async def search_seeds(
     cache: SQLiteCache | None = None,
     scorer: LocalScorer | None = None,
     mode: SearchMode = "web",
+    bypass_cache: bool = False,
 ) -> list[SeedResult]:
-    """Multi-provider search with Focus Modes, A-vs-B fan-out, and hybrid RRF pre-ranking."""
+    """Multi-provider search with Focus Modes, PDF intent, A-vs-B fan-out, and hybrid RRF pre-ranking."""
     if max_results <= 0 or not query.strip():
         return []
 
+    wants_pdf = query_requests_pdf(query)
     cache_key = f"[{mode}] {query}" if mode != "web" else query
-    if cache is not None and not searxng_url:
+    if cache is not None and not searxng_url and not bypass_cache:
         cached = await cache.get_search(cache_key)
-        if cached:
+        # Do not get trapped inside a stale tiny (<4 URL) cached result list.
+        if cached and len(cached) >= min(4, max_results):
             return [
                 SeedResult(url=u, score=round(1.0 - i * 0.02, 4), providers=["cache"])
-                for i, u in enumerate(_dedupe_filter(cached, max_results))
+                for i, u in enumerate(_dedupe_filter(cached, max_results, allow_pdf=wants_pdf))
             ]
 
     if searxng_url:
         raw_urls = await _searxng_search(query, max_results, searxng_url)
         return [
             SeedResult(url=u, score=round(1.0 - i * 0.02, 4), providers=["searxng"])
-            for i, u in enumerate(_dedupe_filter(raw_urls, max_results))
+            for i, u in enumerate(_dedupe_filter(raw_urls, max_results, allow_pdf=wants_pdf))
         ]
 
     is_ru = mode == "ru" or has_cyrillic(query)
@@ -638,6 +652,12 @@ async def search_seeds(
             tasks.append(("ddg_lite_simp", 0.75, asyncio.create_task(_ddg_lite_items(simp, max_results))))
         tasks.append(("ddgs", 0.80, asyncio.create_task(asyncio.to_thread(_ddgs_search_items_sync, query, max_results))))
         tasks.append(("wiki", 0.45, asyncio.create_task(_wiki_search_items(simp, max_results=5))))
+
+    # When user explicitly requests PDFs, add a targeted filetype:pdf search in parallel.
+    if wants_pdf and "filetype:" not in query.lower():
+        pdf_query = f"{simp} filetype:pdf"
+        tasks.append(("ddg_lite_pdf", 1.10, asyncio.create_task(_ddg_lite_items(pdf_query, max_results))))
+        tasks.append(("ddgs_pdf", 1.00, asyncio.create_task(asyncio.to_thread(_ddgs_search_items_sync, pdf_query, max_results))))
 
     # Focus mode specialized free API providers.
     if mode == "academic":
@@ -657,7 +677,7 @@ async def search_seeds(
     batches: list[tuple[str, float, list[SeedResult]]] = []
     grace_deadline: float | None = None
     loop = asyncio.get_running_loop()
-    hard_deadline = loop.time() + 3.5
+    hard_deadline = loop.time() + (4.5 if bypass_cache else 3.5)
 
     while pending:
         now = loop.time()
@@ -675,22 +695,33 @@ async def search_seeds(
             if res:
                 batches.append((name, weight, res))
                 if grace_deadline is None and len(res) >= 3:
-                    grace_deadline = min(loop.time() + 1.2, hard_deadline)
+                    grace_deadline = min(loop.time() + 1.5, hard_deadline)
 
     for leftover in pending:
         leftover.cancel()
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
 
-    fused = _fuse_and_rank_seeds(query, batches, max_results=max_results, scorer=scorer, mode=mode)
+    # Filter out disallowed binary URLs (while preserving .pdf when user requested PDFs).
+    filtered_batches: list[tuple[str, float, list[SeedResult]]] = []
+    for name, weight, items in batches:
+        kept = [it for it in items if is_html_url(it.url, allow_pdf=wants_pdf) and not _is_wiki_meta_url(it.url)]
+        if kept:
+            filtered_batches.append((name, weight, kept))
 
-    # Last-resort Brave HTML fallback only if all concurrent providers returned empty.
-    if not fused:
+    fused = _fuse_and_rank_seeds(query, filtered_batches, max_results=max_results, scorer=scorer, mode=mode)
+
+    # Widen recall via Brave HTML fallback whenever providers returned fewer than 5 results.
+    if len(fused) < min(5, max_results):
         brave_urls = await _brave_html_fallback(query, max_results)
-        fused = [
-            SeedResult(url=u, score=round(0.5 - i * 0.02, 4), providers=["brave"])
-            for i, u in enumerate(_dedupe_filter(brave_urls, max_results))
-        ]
+        seen_norms = {normalize_url(s.url) for s in fused}
+        for i, u in enumerate(_dedupe_filter(brave_urls, max_results, allow_pdf=wants_pdf)):
+            norm = normalize_url(u)
+            if norm not in seen_norms:
+                seen_norms.add(norm)
+                fused.append(SeedResult(url=u, score=round(0.5 - i * 0.02, 4), providers=["brave"]))
+                if len(fused) >= max_results:
+                    break
 
     if cache is not None and fused:
         await cache.set_search(cache_key, [s.url for s in fused])

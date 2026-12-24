@@ -67,8 +67,11 @@ class DeepZeroCrawler:
         scorer: LocalScorer | None = None,
         concurrency: int = 6,
         per_domain_concurrency: int = 2,
-        high_conf_score: float = 0.78,
-        high_conf_target: int = 2,
+        high_conf_score: float = 0.84,
+        high_conf_target: int = 3,
+        min_pages_before_stop: int | None = None,
+        allow_early_stop: bool = True,
+        allow_pdf: bool = False,
         min_link_score: float | None = None,
         on_event: Callable[[CrawlEvent], None] | None = None,
     ) -> None:
@@ -79,6 +82,9 @@ class DeepZeroCrawler:
         self.per_domain_concurrency = max(1, per_domain_concurrency)
         self.high_conf_score = high_conf_score
         self.high_conf_target = max(1, high_conf_target)
+        self.min_pages_before_stop = min_pages_before_stop
+        self.allow_early_stop = allow_early_stop
+        self.allow_pdf = allow_pdf
         self.min_link_score = min_link_score
         self.on_event = on_event
         self._scorer_lock = asyncio.Lock()
@@ -129,10 +135,18 @@ class DeepZeroCrawler:
         frontier = SemanticFrontier(
             max_depth=self.config.max_depth,
             max_pages_per_domain=self.config.max_pages_per_domain,
+            allow_pdf=self.allow_pdf,
         )
         stats = CrawlStats(nav_tokens=0)
         all_chunks: list[ScoredChunk] = []
         high_conf_keys: set[str] = set()
+        high_conf_domains: set[str] = set()
+        min_pages = (
+            self.min_pages_before_stop
+            if self.min_pages_before_stop is not None
+            else min(5, self.config.max_pages)
+        )
+        is_single_seed = len(normalized_seeds) == 1
         visited_urls: list[str] = []
         events: list[CrawlEvent] = []
         domain_sems: dict[str, asyncio.Semaphore] = defaultdict(
@@ -160,7 +174,7 @@ class DeepZeroCrawler:
                 asyncio.to_thread(self.scorer.warmup_reranker)
             )
 
-        async def _process_one(cand: LinkCandidate) -> tuple[LinkCandidate, CrawlEvent, list[ScoredChunk], list[LinkCandidate]]:
+        async def _process_one(cand: LinkCandidate) -> tuple[LinkCandidate, CrawlEvent, list[ScoredChunk], list[LinkCandidate], int]:
             domain = normalize_url(cand.url).split("/")[2] if "://" in cand.url else ""
             try:
                 async with domain_sems[domain]:
@@ -182,7 +196,7 @@ class DeepZeroCrawler:
                     link_score=cand.score,
                     error="fetch_timeout_35s",
                 )
-                return cand, evt, [], []
+                return cand, evt, [], [], 0
 
             if page.error is not None:
                 evt = CrawlEvent(
@@ -195,7 +209,7 @@ class DeepZeroCrawler:
                     link_score=cand.score,
                     error=page.error,
                 )
-                return cand, evt, [], []
+                return cand, evt, [], [], 0
 
             chunks = await self._score_chunks_async(page.url, page.clean_text, depth=cand.depth)
             top_score = chunks[0].score if chunks else 0.0
@@ -210,7 +224,7 @@ class DeepZeroCrawler:
                 top_chunk_score=top_score,
                 chunks_found=len(chunks),
             )
-            return cand, evt, chunks, page.links
+            return cand, evt, chunks, page.links, len(page.clean_text)
 
         pending: set[asyncio.Task] = set()
         pages_started = 0
@@ -252,7 +266,7 @@ class DeepZeroCrawler:
             if not done and deadline is not None and time.perf_counter() >= deadline:
                 stop_early = True
             for task in done:
-                cand, evt, chunks, outbound = task.result()
+                cand, evt, chunks, outbound, clean_len = task.result()
                 stats.pages_visited += 1
                 visited_urls.append(evt.url)
                 if evt.fetched_via == "cache":
@@ -264,9 +278,14 @@ class DeepZeroCrawler:
                     frontier.record_page_outcome(evt.url, relevant_chunks=len(chunks))
                     if chunks:
                         all_chunks.extend(chunks)
+                        dom = urlparse(evt.url).netloc.lower()
+                        is_stub = clean_len < 500 and not (self.allow_pdf and evt.title == "PDF Document")
+                        single_seed_thresh = min(self.high_conf_score, 0.78)
                         for ch in chunks:
-                            if ch.score >= self.high_conf_score:
+                            if is_single_seed and ch.score >= single_seed_thresh:
                                 high_conf_keys.add(" ".join(ch.text.lower().split())[:240])
+                            if ch.score >= self.high_conf_score and not is_stub and dom:
+                                high_conf_domains.add(dom)
 
                     if outbound and not stop_early and cand.depth < self.config.max_depth:
                         eligible = [
@@ -293,8 +312,15 @@ class DeepZeroCrawler:
                 if self.on_event is not None:
                     self.on_event(evt)
 
-                if len(high_conf_keys) >= self.high_conf_target:
-                    stop_early = True
+                if self.allow_early_stop:
+                    if is_single_seed and len(high_conf_keys) >= 2:
+                        stop_early = True
+                    elif (
+                        not is_single_seed
+                        and stats.pages_visited >= min_pages
+                        and len(high_conf_domains) >= self.high_conf_target
+                    ):
+                        stop_early = True
 
             if stop_early and pending:
                 for task in pending:
