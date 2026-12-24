@@ -1,6 +1,6 @@
 [project]
 name = "deepzero"
-version = "0.5.0"
+version = "0.6.0"
 description = "Zero-token deep web search MCP & CLI for AI agents — local ONNX + BM25 routing and single-shot grounded citations."
 readme = "README.md"
 license = "MIT"

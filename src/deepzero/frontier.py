@@ -88,11 +88,13 @@ class SemanticFrontier:
         max_pages_per_domain: int = 8,
         decay_miss_limit: int = 2,
         decay_penalty_step: float = 0.25,
+        allow_pdf: bool = False,
     ) -> None:
         self.max_depth = max_depth
         self.max_pages_per_domain = max_pages_per_domain
         self.decay_miss_limit = decay_miss_limit
         self.decay_penalty_step = decay_penalty_step
+        self.allow_pdf = allow_pdf
 
         self._heap: list[tuple[float, int, float, LinkCandidate]] = []
         self._counter = 0
@@ -118,7 +120,7 @@ class SemanticFrontier:
 
         self.links_discovered += 1
 
-        if not is_html_url(norm):
+        if not is_html_url(norm, allow_pdf=self.allow_pdf):
             self.links_pruned += 1
             return False
 
@@ -189,7 +191,7 @@ class SemanticFrontier:
         norm = normalize_url(url)
         if norm in self.seen_urls:
             return False
-        if depth > self.max_depth or not is_html_url(norm) or is_trap_url(norm):
+        if depth > self.max_depth or not is_html_url(norm, allow_pdf=self.allow_pdf) or is_trap_url(norm):
             self.links_discovered += 1
             self.links_pruned += 1
             self.seen_urls.add(norm)

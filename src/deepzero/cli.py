@@ -40,7 +40,7 @@ from deepzero.models import (
     SearchMode,
 )
 from deepzero.scorer import LocalScorer
-from deepzero.search import search_seeds
+from deepzero.search import query_requests_pdf, search_seeds
 
 app = typer.Typer(
     name="deepzero",
@@ -178,9 +178,13 @@ async def _run_pipeline(
     json_output: bool,
     use_cache: bool,
     scorer: LocalScorer | None = None,
+    allow_early_stop: bool = True,
+    bypass_search_cache: bool = False,
+    max_seeds: int = 12,
 ) -> tuple[FinalReport, list[ScoredChunk]]:
     console = Console(stderr=json_output)
     t0 = time.perf_counter()
+    wants_pdf = query_requests_pdf(config.query)
 
     active_scorer = scorer or LocalScorer(chunk_threshold=config.chunk_threshold)
     active_scorer.chunk_threshold = config.chunk_threshold
@@ -191,16 +195,18 @@ async def _run_pipeline(
             seeds = [seed_url]
         else:
             if not json_output:
-                console.print(f"[dim]Searching seed URLs for:[/dim] {escape(config.query)}")
+                hint = " [dim](PDF intent detected)[/dim]" if wants_pdf else ""
+                console.print(f"[dim]Searching seed URLs for:[/dim] {escape(config.query)}{hint}")
             # Pipeline FastEmbed warmup concurrently with network seed search (zero extra RAM/GPU).
             await asyncio.to_thread(active_scorer.warmup, config.query)
             seeds = await search_seeds(
                 config.query,
-                max_results=12,
+                max_results=max_seeds,
                 searxng_url=config.searxng_url,
                 cache=cache_ctx,
                 scorer=active_scorer,
                 mode=config.mode,
+                bypass_cache=bypass_search_cache,
             )
 
         if not seeds:
@@ -221,9 +227,16 @@ async def _run_pipeline(
         async with HybridFetcher(
             cache=cache_ctx,
             use_playwright_fallback=config.use_playwright_fallback,
+            allow_pdf=wants_pdf,
         ) as fetcher:
             if json_output:
-                crawler = DeepZeroCrawler(config=config, fetcher=fetcher, scorer=active_scorer)
+                crawler = DeepZeroCrawler(
+                    config=config,
+                    fetcher=fetcher,
+                    scorer=active_scorer,
+                    allow_early_stop=allow_early_stop,
+                    allow_pdf=wants_pdf,
+                )
                 crawl_out = await crawler.run(seeds)
             else:
                 with Live(
@@ -239,6 +252,8 @@ async def _run_pipeline(
                         config=config,
                         fetcher=fetcher,
                         scorer=active_scorer,
+                        allow_early_stop=allow_early_stop,
+                        allow_pdf=wants_pdf,
                         on_event=on_event,
                     )
                     crawl_out = await crawler.run(seeds)
@@ -309,6 +324,9 @@ def _execute_search(
     no_playwright: bool = False,
     no_cache: bool = False,
     keep_ollama: bool = False,
+    allow_early_stop: bool = True,
+    bypass_search_cache: bool = False,
+    max_seeds: int = 12,
 ) -> None:
     _configure_stdio()
     config = CrawlConfig(
@@ -353,6 +371,9 @@ def _execute_search(
                 no_llm=effective_no_llm,
                 json_output=json_output,
                 use_cache=not no_cache,
+                allow_early_stop=allow_early_stop,
+                bypass_search_cache=bypass_search_cache,
+                max_seeds=max_seeds,
             )
         )
     except KeyboardInterrupt:
@@ -445,6 +466,9 @@ def deep_preset_cmd(
         json_output=json_output,
         no_llm=no_llm,
         keep_ollama=keep_ollama,
+        allow_early_stop=False,
+        bypass_search_cache=True,
+        max_seeds=16,
     )
 
 
@@ -712,6 +736,9 @@ def chat_cmd(
             run_pages = max_pages
             run_timeout: float | None = 45.0
             run_no_llm = not llm_enabled
+            run_early_stop = True
+            run_bypass_search = False
+            run_max_seeds = 12
 
             if lower.startswith("/fast "):
                 run_query = raw[6:].strip()
@@ -724,6 +751,9 @@ def chat_cmd(
                 run_depth = 3
                 run_pages = 15
                 run_timeout = 60.0
+                run_early_stop = False
+                run_bypass_search = True
+                run_max_seeds = 16
 
             if not run_query:
                 continue
@@ -745,6 +775,9 @@ def chat_cmd(
                     json_output=False,
                     use_cache=True,
                     scorer=scorer,
+                    allow_early_stop=run_early_stop,
+                    bypass_search_cache=run_bypass_search,
+                    max_seeds=run_max_seeds,
                 )
             )
             _render_report(console, report, no_llm=run_no_llm, chunks=chunks)

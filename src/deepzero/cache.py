@@ -49,11 +49,11 @@ class SQLiteCache:
 
     def __init__(
         self,
-        db_path: Path | str = DEFAULT_CACHE_PATH,
+        db_path: Path | str | None = None,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
         search_ttl_seconds: int = DEFAULT_SEARCH_TTL_SECONDS,
     ) -> None:
-        self.db_path = Path(db_path)
+        self.db_path = Path(db_path if db_path is not None else DEFAULT_CACHE_PATH)
         self.ttl_seconds = ttl_seconds
         self.search_ttl_seconds = search_ttl_seconds
         self._conn: aiosqlite.Connection | None = None

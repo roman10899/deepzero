@@ -313,12 +313,14 @@ class HybridFetcher:
         browser_timeout_ms: int = 8000,
         respect_robots: bool = True,
         allowed_origins: set[str] | None = None,
+        allow_pdf: bool = False,
     ) -> None:
         self.cache = cache
         self.use_playwright_fallback = use_playwright_fallback
         self.http_timeout = http_timeout
         self.browser_timeout_ms = browser_timeout_ms
         self.respect_robots = respect_robots
+        self.allow_pdf = allow_pdf
         self.allowed_origins: set[str] = set(allowed_origins or ())
         self._politeness = DomainPoliteness()
         self._session: AsyncSession | None = None
@@ -579,6 +581,11 @@ class HybridFetcher:
                 return status, current_url, "", f"http_status_{status}"
 
             content_type = (resp.headers.get("content-type") or "").lower()
+            if self.allow_pdf and (
+                "application/pdf" in content_type or urlparse(current_url).path.lower().endswith(".pdf")
+            ):
+                return status, current_url, "__DEEPZERO_PDF__", None
+
             if content_type and not any(
                 marker in content_type for marker in ("text/html", "application/xhtml", "text/plain")
             ):
@@ -682,6 +689,30 @@ class HybridFetcher:
                 await self.cache.set(api_hit)
             return api_hit
 
+        if self.allow_pdf and urlparse(norm_url).path.lower().endswith(".pdf"):
+            session = self._get_session()
+            allowed, reason = await validate_crawl_url(norm_url, allowed_origins=self.allowed_origins)
+            if not allowed:
+                return PageResult(url=norm_url, status_code=0, fetched_via="http", error=reason)
+            try:
+                head_resp = await session.head(norm_url, timeout=(3.0, 5.0), allow_redirects=True)
+                status = int(head_resp.status_code)
+                final_pdf = str(getattr(head_resp, "url", norm_url) or norm_url)
+                ctype = (head_resp.headers.get("content-type") or "").lower()
+                if status >= 400 and status not in {403, 405}:
+                    return PageResult(url=norm_url, status_code=status, fetched_via="http", error=f"http_status_{status}")
+                note = f" (content-type: {ctype})" if ctype else ""
+                return PageResult(
+                    url=normalize_url(final_pdf),
+                    status_code=status,
+                    title="PDF Document",
+                    clean_text=f"Direct public PDF file discovered at {final_pdf}{note}.",
+                    links=[],
+                    fetched_via="http",
+                )
+            except Exception as exc:
+                return PageResult(url=norm_url, status_code=0, fetched_via="http", error=f"http_error: {exc}")
+
         status, final_url, html, err = await self._fetch_http(norm_url)
         if err is not None:
             return PageResult(
@@ -689,6 +720,16 @@ class HybridFetcher:
                 status_code=status,
                 fetched_via="http",
                 error=err,
+            )
+
+        if html == "__DEEPZERO_PDF__":
+            return PageResult(
+                url=normalize_url(final_url),
+                status_code=status,
+                title="PDF Document",
+                clean_text=f"Direct public PDF file discovered at {final_url} (HTTP {status}).",
+                links=[],
+                fetched_via="http",
             )
 
         result = self._parse_html(final_url, status, html, depth=depth, fetched_via="http")
