@@ -16,10 +16,10 @@ from starlette.routing import Route
 
 from deepzero.cache import SQLiteCache
 from deepzero.crawler import CrawlEvent, DeepZeroCrawler
-from deepzero.extractor import extract_grounded_answer
+from deepzero.extractor import build_dedup_sources, extract_grounded_answer
 from deepzero.fetcher import HybridFetcher
 from deepzero.lifecycle import get_system_status, stop_ollama_processes
-from deepzero.models import CrawlConfig, CrawlStats, ExtractedItem, FinalReport
+from deepzero.models import CrawlConfig, CrawlStats, ExtractedItem, FinalReport, SearchMode
 from deepzero.scorer import LocalScorer
 from deepzero.search import search_seeds
 
@@ -150,9 +150,17 @@ _INDEX_HTML = r"""<!doctype html>
       <button class="danger" id="stopBtn" type="button" onclick="cancelSearch()" style="display:none">Stop</button>
     </form>
     <div class="opts">
+      <select id="mode" title="Focus mode">
+        <option value="web">Mode: web</option>
+        <option value="docs">Mode: docs</option>
+        <option value="code">Mode: code</option>
+        <option value="academic">Mode: academic</option>
+        <option value="ru">Mode: ru</option>
+      </select>
       <input id="seed" type="text" placeholder="Optional seed URL (https://...)" />
       <label>Depth <input id="depth" type="number" min="0" max="6" value="2" /></label>
       <label>Max pages <input id="maxPages" type="number" min="1" max="50" value="8" /></label>
+      <label>Timeout(s) <input id="timeoutSec" type="number" min="5" max="180" value="45" /></label>
       <label><input id="noLlm" type="checkbox" /> Zero-LLM only</label>
     </div>
     <div class="history" id="history"></div>
@@ -227,22 +235,26 @@ function cancelSearch() {
   }
 }
 
-function loadHistory() {
-  const hist = JSON.parse(localStorage.getItem("dz_history") || "[]");
-  const box = el("history");
-  box.innerHTML = "";
-  hist.slice(0, 6).forEach(q => {
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "hist-chip"; b.textContent = q;
-    b.onclick = () => { el("query").value = q; };
-    box.appendChild(b);
-  });
+async function loadHistory() {
+  try {
+    const r = await fetch("/api/history");
+    const rows = await r.json();
+    const box = el("history");
+    box.innerHTML = "";
+    rows.slice(0, 8).forEach(entry => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "hist-chip";
+      b.textContent = `[${entry.mode}] ${entry.query}`;
+      b.onclick = () => {
+        el("query").value = entry.query;
+        if (entry.report && entry.report.summary) renderReport(entry.report);
+      };
+      box.appendChild(b);
+    });
+  } catch {}
 }
 
-function saveHistory(q) {
-  let hist = JSON.parse(localStorage.getItem("dz_history") || "[]");
-  hist = [q, ...hist.filter(x => x !== q)].slice(0, 8);
-  localStorage.setItem("dz_history", JSON.stringify(hist));
+function saveHistory(_q) {
   loadHistory();
 }
 
@@ -354,9 +366,11 @@ async function runSearch(ev) {
 
   const body = {
     query,
+    mode: el("mode").value || "web",
     seed_url: el("seed").value.trim() || null,
     max_depth: parseInt(el("depth").value || "2", 10),
     max_pages: parseInt(el("maxPages").value || "8", 10),
+    timeout_sec: parseFloat(el("timeoutSec").value || "45"),
     no_llm: el("noLlm").checked,
   };
 
@@ -461,6 +475,11 @@ def create_app(
             await cache.clear()
         return JSONResponse({"ok": True})
 
+    async def history_list(_request: Request) -> JSONResponse:
+        async with SQLiteCache() as cache:
+            rows = await cache.list_history(limit=12)
+        return JSONResponse(rows)
+
     async def shutdown(_request: Request) -> JSONResponse:
         status_now = get_system_status(base_url=default_base_url, model=default_model)
         has_managed = status_now.get("managed_ollama_pid") is not None
@@ -489,6 +508,11 @@ def create_app(
         if not query:
             return JSONResponse({"error": "Empty query"}, status_code=400)  # type: ignore[return-value]
 
+        mode_raw = str(body.get("mode") or "web").lower()
+        valid_modes = {"web", "docs", "code", "academic", "ru"}
+        mode: SearchMode = mode_raw if mode_raw in valid_modes else "web"  # type: ignore[assignment]
+        timeout_sec = body.get("timeout_sec")
+        timeout_val = max(5.0, min(float(timeout_sec), 300.0)) if timeout_sec else 45.0
         seed_url = str(body.get("seed_url") or "").strip() or None
         max_depth = max(0, min(int(body.get("max_depth", 2)), 6))
         max_pages = max(1, min(int(body.get("max_pages", 8)), 50))
@@ -498,8 +522,10 @@ def create_app(
 
         config = CrawlConfig(
             query=query,
+            mode=mode,
             max_depth=max_depth,
             max_pages=max_pages,
+            timeout_sec=timeout_val,
             searxng_url=os.getenv("DEEPZERO_SEARXNG_URL") or None,
             llm_provider=provider,
             llm_model=os.getenv("DEEPZERO_LLM_MODEL", default_model),
@@ -524,6 +550,7 @@ def create_app(
                             searxng_url=config.searxng_url,
                             cache=cache,
                             scorer=scorer,
+                            mode=config.mode,
                         )
                     if not seeds:
                         await queue.put(
@@ -617,17 +644,17 @@ def create_app(
                     stats.extraction_tokens = extract_tokens
                     stats.elapsed_sec = round(time.perf_counter() - t0, 3)
 
-                await queue.put(
-                    {
-                        "type": "report",
-                        "report": FinalReport(
-                            query=query,
-                            summary=summary,
-                            items=items,
-                            stats=stats,
-                        ).model_dump(),
-                    }
+                clean_summary, sources = build_dedup_sources(items, summary=summary)
+                final_report = FinalReport(
+                    query=query,
+                    summary=clean_summary,
+                    items=items,
+                    sources=sources,
+                    stats=stats,
                 )
+                async with SQLiteCache() as hcache:
+                    await hcache.save_history(query, final_report.model_dump_json(), mode=config.mode)
+                await queue.put({"type": "report", "report": final_report.model_dump()})
             except Exception as exc:
                 await queue.put({"type": "error", "text": f"{type(exc).__name__}: {exc}"})
             finally:
@@ -658,6 +685,7 @@ def create_app(
         routes=[
             Route("/", index),
             Route("/api/status", status),
+            Route("/api/history", history_list),
             Route("/api/search", search_stream, methods=["POST"]),
             Route("/api/cache/clear", cache_clear, methods=["POST"]),
             Route("/api/shutdown", shutdown, methods=["POST"]),

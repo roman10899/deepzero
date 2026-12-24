@@ -1,6 +1,6 @@
-# DeepZero v0.3
+# DeepZero v0.4
 
-Ultra-token-efficient deep web navigator with **zero LLM tokens for navigation**, **two-stage multilingual local retrieval**, **public JSON API fast-paths**, **security hardening**, **single-shot `chunk_id` extraction**, and a **one-command Web UI + lifecycle manager**.
+Ultra-token-efficient deep web navigator with **zero LLM tokens for navigation**, **two-stage multilingual local retrieval**, **Focus Modes (`web|docs|code|academic|ru`)**, **public JSON API fast-paths**, **inline `[1]` citations**, **persistent SQLite history**, **SimpleQA-lite eval**, **security hardening**, and a **one-command Web UI + lifecycle manager**.
 
 ## One-Command Launch & Shutdown
 
@@ -12,15 +12,27 @@ Ultra-token-efficient deep web navigator with **zero LLM tokens for navigation**
 # Stop everything cleanly:
 .\dz.ps1 stop
 
-# Health dashboard / diagnostics / cache:
+# Health dashboard / diagnostics / history / eval / cache:
 uv run deepzero status
 uv run deepzero doctor
+uv run deepzero history
+uv run deepzero eval
+uv run deepzero eval --live
 uv run deepzero cache stats
 uv run deepzero cache clear
 
 # Interactive REPL (keeps FastEmbed + Ollama warm in VRAM):
 uv run deepzero chat
 ```
+
+## v0.4 Additions
+- **Focus Modes (`--mode web|docs|code|academic|ru`) + `"A vs B"` fan-out**: Free official **arXiv Atom API** in `academic` mode, **GitHub Repo Search API** in `code` mode, mode-tuned domain weights, and non-LLM comparison decomposition (`A vs B` → parallel `A`, `B`, `A vs B` fused via RRF).
+- **Inline Citations `[1]` & Deduplicated Sources**: Summary cites `[1]`, `[2]` inline with a single numbered `Sources` list in CLI, Web UI, and MCP Markdown.
+- **Global Time Budget (`--timeout-sec`)**: Gracefully drains and returns the best collected chunks when a deadline hits.
+- **Persistent SQLite History**: Full reports saved in `history` table (`deepzero history`, `/api/history`, clickable history chips in Web UI).
+- **SimpleQA-lite Benchmark (`deepzero eval`)**: Offline 6-case EN/RU/cross-lingual suite + `--live` mode verifying accuracy, `nav_tokens=0`, extraction tokens, and latency.
+- **MCP Guardrails**: `deep_search` reports `sources_read: N` and explicitly warns when zero claims pass verbatim quote verification.
+- **Ethical Anti-Bot Policy**: Uses legitimate public APIs (StackExchange v2.3, Wikipedia Action API, GitHub API, arXiv API) and standard `curl_cffi` browser-parity headers (`Accept-Language`); does **not** bypass CAPTCHAs or anti-bot challenges (detects `blocked_antibot` and pivots cleanly to alternative sources).
 
 ## v0.3 Measured Improvements (Live Benchmarks, Same Hardware)
 

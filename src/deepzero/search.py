@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, unquote, urlparse
@@ -15,7 +16,7 @@ from ddgs.exceptions import DDGSException
 from selectolax.lexbor import LexborHTMLParser
 
 from deepzero.cache import SQLiteCache, normalize_url
-from deepzero.models import LinkCandidate, SeedResult
+from deepzero.models import LinkCandidate, SearchMode, SeedResult
 
 if TYPE_CHECKING:
     from deepzero.scorer import LocalScorer
@@ -83,6 +84,29 @@ _ANTIBOT_FORUMS = (
 )
 _OLD_DOC_VER_RE = re.compile(r"/docs/(?:[89]|1[0-7])/")
 _MIRROR_SUFFIX_RE = re.compile(r"\s*[-–|]\s*(?:docs\.rs|rust|documentation|python [\d.]+ documentation)\s*$", re.I)
+_COMPARISON_RE = re.compile(
+    r"^\s*(.+?)\s+(?:vs\.?|versus|против|compared\s+to)\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+_MODE_BOOST_DOMAINS: dict[str, tuple[str, ...]] = {
+    "docs": ("docs.python.org", "peps.python.org", "docs.rs", "doc.rust-lang.org", "developer.mozilla.org", "postgresql.org", "kubernetes.io", "react.dev", "fastapi.tiangolo.com"),
+    "code": ("github.com", "gitlab.com", "docs.rs", "stackoverflow.com", "pypi.org", "npmjs.com"),
+    "academic": ("arxiv.org", "semanticscholar.org", "aclanthology.org", "openreview.net", "pubmed.ncbi.nlm.nih.gov", "wikipedia.org"),
+    "ru": ("ru.wikipedia.org", "habr.com", "postgrespro.ru", "cyberleninka.ru", "tproger.ru"),
+}
+
+
+def expand_comparison_queries(query: str) -> list[str]:
+    """Decompose 'A vs B' comparisons into orthogonal sub-queries without any LLM call."""
+    m = _COMPARISON_RE.match(query.strip())
+    if not m:
+        return []
+    left = m.group(1).strip(" ?.,")
+    right = m.group(2).strip(" ?.,")
+    if len(left) < 2 or len(right) < 2:
+        return []
+    return [_simplify_query(left, max_terms=3) or left, _simplify_query(right, max_terms=3) or right]
 
 
 def has_cyrillic(text: str) -> bool:
@@ -143,7 +167,7 @@ def _dedupe_filter(urls: list[str], max_results: int) -> list[str]:
     return cleaned
 
 
-def _domain_adjustment(url: str) -> float:
+def _domain_adjustment(url: str, mode: SearchMode = "web") -> float:
     parsed = urlparse(url)
     host = parsed.netloc.lower()
     adj = 0.0
@@ -153,6 +177,9 @@ def _domain_adjustment(url: str) -> float:
         adj -= 0.10
     elif any(host == d or host.endswith(f".{d}") for d in _ANTIBOT_FORUMS):
         adj -= 0.08
+    mode_domains = _MODE_BOOST_DOMAINS.get(mode, ())
+    if mode_domains and any(host == d or host.endswith(f".{d}") for d in mode_domains):
+        adj += 0.12
     if _OLD_DOC_VER_RE.search(parsed.path):
         adj -= 0.05
     return adj
@@ -347,6 +374,78 @@ async def _wiki_search_items(query: str, max_results: int = 5) -> list[SeedResul
     return results
 
 
+async def _arxiv_search_items(query: str, max_results: int = 5) -> list[SeedResult]:
+    """Free official arXiv Atom API search (used in academic Focus Mode)."""
+    term = _simplify_query(query, max_terms=5) or query
+    try:
+        async with AsyncSession(impersonate="chrome") as session:
+            resp = await session.get(
+                "https://export.arxiv.org/api/query",
+                params={"search_query": f"all:{term}", "max_results": min(max_results, 6)},
+                timeout=(3.0, 5.0),
+            )
+            if resp.status_code != 200 or not resp.text:
+                return []
+    except Exception:
+        return []
+
+    results: list[SeedResult] = []
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    try:
+        root = ET.fromstring(resp.text)
+    except ET.ParseError:
+        return []
+    for entry in root.findall("a:entry", ns):
+        id_node = entry.find("a:id", ns)
+        title_node = entry.find("a:title", ns)
+        sum_node = entry.find("a:summary", ns)
+        if id_node is None or not id_node.text:
+            continue
+        url = id_node.text.strip().replace("http://", "https://")
+        results.append(
+            SeedResult(
+                url=url,
+                title=re.sub(r"\s+", " ", (title_node.text or "")).strip() if title_node is not None else "",
+                snippet=re.sub(r"\s+", " ", (sum_node.text or ""))[:220].strip() if sum_node is not None else "",
+                providers=["arxiv"],
+            )
+        )
+    return results
+
+
+async def _github_repo_search_items(query: str, max_results: int = 5) -> list[SeedResult]:
+    """Free unauthenticated GitHub repository search API (used in code Focus Mode)."""
+    term = _simplify_query(query, max_terms=4) or query
+    try:
+        async with AsyncSession(impersonate="chrome") as session:
+            resp = await session.get(
+                "https://api.github.com/search/repositories",
+                params={"q": term, "per_page": min(max_results, 5), "sort": "stars"},
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "DeepZero/0.4"},
+                timeout=(3.0, 5.0),
+            )
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+    except Exception:
+        return []
+
+    results: list[SeedResult] = []
+    for repo in data.get("items", []) or []:
+        url = str(repo.get("html_url") or "").strip()
+        if not url:
+            continue
+        results.append(
+            SeedResult(
+                url=url,
+                title=str(repo.get("full_name") or "").strip(),
+                snippet=str(repo.get("description") or "").strip()[:200],
+                providers=["github"],
+            )
+        )
+    return results
+
+
 async def _brave_html_fallback(query: str, max_results: int) -> list[str]:
     """Last-resort keyless curl_cffi fallback against Brave Search HTML."""
     try:
@@ -401,6 +500,7 @@ def _fuse_and_rank_seeds(
     max_results: int,
     scorer: LocalScorer | None = None,
     max_per_domain: int = 2,
+    mode: SearchMode = "web",
 ) -> list[SeedResult]:
     """Combine multi-provider results via RRF + optional LocalScorer + domain heuristics + mirror dedupe."""
     by_norm: dict[str, SeedResult] = {}
@@ -463,7 +563,7 @@ def _fuse_and_rank_seeds(
         seed = by_norm[norm]
         rrf_norm = rrf_scores[norm] / max_rrf
         sem = sem_by_norm.get(norm, rrf_norm)
-        adj = _domain_adjustment(seed.url)
+        adj = _domain_adjustment(seed.url, mode=mode)
         final = 0.45 * rrf_norm + 0.40 * sem + adj if sem_by_norm else rrf_norm + adj
         ranked.append(seed.model_copy(update={"score": round(final, 6)}))
 
@@ -502,13 +602,15 @@ async def search_seeds(
     searxng_url: str | None = None,
     cache: SQLiteCache | None = None,
     scorer: LocalScorer | None = None,
+    mode: SearchMode = "web",
 ) -> list[SeedResult]:
-    """Multi-provider search returning pre-ranked SeedResult items with title & snippet."""
+    """Multi-provider search with Focus Modes, A-vs-B fan-out, and hybrid RRF pre-ranking."""
     if max_results <= 0 or not query.strip():
         return []
 
+    cache_key = f"[{mode}] {query}" if mode != "web" else query
     if cache is not None and not searxng_url:
-        cached = await cache.get_search(query)
+        cached = await cache.get_search(cache_key)
         if cached:
             return [
                 SeedResult(url=u, score=round(1.0 - i * 0.02, 4), providers=["cache"])
@@ -522,7 +624,7 @@ async def search_seeds(
             for i, u in enumerate(_dedupe_filter(raw_urls, max_results))
         ]
 
-    is_ru = has_cyrillic(query)
+    is_ru = mode == "ru" or has_cyrillic(query)
     simp = _simplify_query(query, max_terms=4) or query
 
     tasks: list[tuple[str, float, asyncio.Task[list[SeedResult]]]] = []
@@ -536,6 +638,19 @@ async def search_seeds(
             tasks.append(("ddg_lite_simp", 0.75, asyncio.create_task(_ddg_lite_items(simp, max_results))))
         tasks.append(("ddgs", 0.80, asyncio.create_task(asyncio.to_thread(_ddgs_search_items_sync, query, max_results))))
         tasks.append(("wiki", 0.45, asyncio.create_task(_wiki_search_items(simp, max_results=5))))
+
+    # Focus mode specialized free API providers.
+    if mode == "academic":
+        tasks.append(("arxiv", 1.15, asyncio.create_task(_arxiv_search_items(query, max_results=5))))
+    elif mode == "code":
+        tasks.append(("github", 1.05, asyncio.create_task(_github_repo_search_items(query, max_results=5))))
+
+    # Orthogonal non-LLM fan-out for "A vs B" comparisons.
+    for idx, sub_q in enumerate(expand_comparison_queries(query)):
+        if is_ru or has_cyrillic(sub_q):
+            tasks.append((f"cmp_lite_{idx}", 0.55, asyncio.create_task(_ddg_lite_items(sub_q, max_results=6))))
+        else:
+            tasks.append((f"cmp_html_{idx}", 0.55, asyncio.create_task(_ddg_html_items(sub_q, max_results=6))))
 
     task_meta = {t: (name, w) for name, w, t in tasks}
     pending: set[asyncio.Task[list[SeedResult]]] = set(task_meta.keys())
@@ -567,7 +682,7 @@ async def search_seeds(
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
 
-    fused = _fuse_and_rank_seeds(query, batches, max_results=max_results, scorer=scorer)
+    fused = _fuse_and_rank_seeds(query, batches, max_results=max_results, scorer=scorer, mode=mode)
 
     # Last-resort Brave HTML fallback only if all concurrent providers returned empty.
     if not fused:
@@ -578,7 +693,7 @@ async def search_seeds(
         ]
 
     if cache is not None and fused:
-        await cache.set_search(query, [s.url for s in fused])
+        await cache.set_search(cache_key, [s.url for s in fused])
     return fused
 
 

@@ -24,7 +24,7 @@ from rich.tree import Tree
 
 from deepzero.cache import SQLiteCache
 from deepzero.crawler import CrawlEvent, DeepZeroCrawler
-from deepzero.extractor import extract_grounded_answer
+from deepzero.extractor import build_dedup_sources, extract_grounded_answer
 from deepzero.fetcher import HybridFetcher
 from deepzero.lifecycle import (
     clear_state_keys,
@@ -42,6 +42,7 @@ from deepzero.models import (
     ExtractedItem,
     FinalReport,
     ScoredChunk,
+    SearchMode,
 )
 from deepzero.scorer import LocalScorer
 from deepzero.search import search_seeds
@@ -54,7 +55,7 @@ app = typer.Typer(
 cache_app = typer.Typer(help="Inspect or clear the local SQLite cache.")
 app.add_typer(cache_app, name="cache")
 
-_SUBCOMMANDS = {"search", "up", "down", "status", "chat", "doctor", "cache", "-h", "--help"}
+_SUBCOMMANDS = {"search", "up", "down", "status", "chat", "doctor", "cache", "history", "eval", "-h", "--help"}
 
 
 def _configure_stdio() -> None:
@@ -132,6 +133,7 @@ def _chunks_to_report(query: str, chunks: list[ScoredChunk], stats: CrawlStats) 
 def _render_report(console: Console, report: FinalReport, no_llm: bool, chunks: list[ScoredChunk]) -> None:
     console.print()
     console.print(Panel(report.summary, title="[bold green]Answer[/bold green]", border_style="green"))
+    src_id_by_url = {s.url: s.id for s in report.sources}
     if no_llm:
         for idx, ch in enumerate(chunks, start=1):
             console.print(f"[bold cyan]{idx}.[/bold cyan] [dim](score={ch.score:.3f}, depth={ch.depth})[/dim] {ch.url}")
@@ -139,9 +141,16 @@ def _render_report(console: Console, report: FinalReport, no_llm: bool, chunks: 
     else:
         for idx, item in enumerate(report.items, start=1):
             badge = "[green]VERIFIED[/green]" if item.verified else "[red]UNVERIFIED[/red]"
-            console.print(f"[bold cyan]{idx}.[/bold cyan] {item.claim} {badge}")
+            sid = src_id_by_url.get(item.source_url)
+            cite = f" [cyan][{sid}][/cyan]" if sid else ""
+            console.print(f"[bold cyan]{idx}.[/bold cyan] {item.claim} {badge}{cite}")
             console.print(f'   [dim]Quote:[/dim] "{item.evidence_quote}"')
-            console.print(f"   [dim]Source:[/dim] {item.source_url}\n")
+            if not sid:
+                console.print(f"   [dim]Source:[/dim] {item.source_url}")
+            console.print()
+    if report.sources and not no_llm:
+        src_lines = "\n".join(f"[cyan][{s.id}][/cyan] {s.url}" for s in report.sources)
+        console.print(Panel(src_lines, title="[bold]Sources[/bold]", border_style="dim"))
     console.print(Panel(_format_stats_bar(report.stats), border_style="blue", padding=(0, 1)))
 
 
@@ -174,6 +183,7 @@ async def _run_pipeline(
                 searxng_url=config.searxng_url,
                 cache=cache_ctx,
                 scorer=active_scorer,
+                mode=config.mode,
             )
 
         if not seeds:
@@ -226,7 +236,13 @@ async def _run_pipeline(
     if no_llm:
         stats.extraction_tokens = 0
         stats.elapsed_sec = round(time.perf_counter() - t0, 3)
-        return _chunks_to_report(config.query, crawl_out.chunks, stats), crawl_out.chunks
+        report = _chunks_to_report(config.query, crawl_out.chunks, stats)
+        _, sources = build_dedup_sources(report.items)
+        report.sources = sources
+        if use_cache:
+            async with SQLiteCache() as hcache:
+                await hcache.save_history(config.query, report.model_dump_json(), mode=config.mode)
+        return report, crawl_out.chunks
 
     try:
         payload, extract_tokens = await extract_grounded_answer(config, crawl_out.chunks)
@@ -239,20 +255,28 @@ async def _run_pipeline(
         )
         return fallback, crawl_out.chunks
 
+    clean_summary, sources = build_dedup_sources(payload.items, summary=payload.summary)
     stats.extraction_tokens = extract_tokens
     stats.elapsed_sec = round(time.perf_counter() - t0, 3)
     report = FinalReport(
         query=config.query,
-        summary=payload.summary,
+        summary=clean_summary,
         items=payload.items,
+        sources=sources,
         stats=stats,
     )
+    if use_cache:
+        async with SQLiteCache() as hcache:
+            await hcache.save_history(config.query, report.model_dump_json(), mode=config.mode)
     return report, crawl_out.chunks
 
 
 @app.command("search")
 def search_cmd(
     query: Annotated[str, typer.Argument(help="Natural-language search prompt.")],
+    mode: Annotated[
+        SearchMode, typer.Option("--mode", help="Focus mode: web, docs, code, academic, ru.")
+    ] = "web",
     depth: Annotated[int, typer.Option("--depth", min=0, max=10, help="Maximum hop depth.")] = 3,
     max_pages: Annotated[int, typer.Option("--max-pages", min=1, max=500, help="Max pages to fetch.")] = 20,
     max_pages_per_domain: Annotated[
@@ -260,6 +284,9 @@ def search_cmd(
     ] = 8,
     top_k: Annotated[int, typer.Option("--top-k", min=1, max=100, help="Top chunks for extraction.")] = 12,
     threshold: Annotated[float, typer.Option("--threshold", min=0.0, max=1.0, help="Chunk score threshold.")] = 0.52,
+    timeout_sec: Annotated[
+        float | None, typer.Option("--timeout-sec", min=1.0, max=600.0, help="Global crawl time budget (sec).")
+    ] = None,
     seed_url: Annotated[str | None, typer.Option("--seed-url", help="Start directly from this URL.")] = None,
     searxng_url: Annotated[str | None, typer.Option("--searxng-url", help="Optional SearXNG instance URL.")] = None,
     provider: Annotated[
@@ -279,11 +306,13 @@ def search_cmd(
     _configure_stdio()
     config = CrawlConfig(
         query=query,
+        mode=mode,
         max_depth=depth,
         max_pages=max_pages,
         max_pages_per_domain=max_pages_per_domain,
         top_k_chunks=top_k,
         chunk_threshold=threshold,
+        timeout_sec=timeout_sec,
         use_playwright_fallback=not no_playwright,
         searxng_url=searxng_url,
         llm_provider=provider,
@@ -538,16 +567,101 @@ def chat_cmd(
         console.print("[green]Bye.[/green]")
 
 
+@app.command("history")
+def history_cmd(
+    limit: Annotated[int, typer.Option("--limit", min=1, max=100)] = 15,
+    clear: Annotated[bool, typer.Option("--clear", help="Clear saved report history.")] = False,
+) -> None:
+    """List or clear saved research reports from SQLite."""
+    _configure_stdio()
+    console = Console()
+
+    async def _run():
+        async with SQLiteCache() as c:
+            if clear:
+                await c.clear_history()
+                return None
+            return await c.list_history(limit=limit)
+
+    rows = asyncio.run(_run())
+    if rows is None:
+        console.print("[green]History cleared.[/green]")
+        return
+    if not rows:
+        console.print("[dim]No saved history yet.[/dim]")
+        return
+    table = Table(title="DeepZero History", border_style="blue")
+    table.add_column("ID", style="cyan", width=5)
+    table.add_column("Mode", width=9)
+    table.add_column("Query")
+    table.add_column("Verified", width=9)
+    table.add_column("Tokens", width=10)
+    for row in rows:
+        rep = row.get("report") or {}
+        items = rep.get("items") or []
+        stats = rep.get("stats") or {}
+        table.add_row(
+            str(row["id"]),
+            str(row["mode"]),
+            str(row["query"])[:60],
+            str(len(items)),
+            str(stats.get("extraction_tokens", 0)),
+        )
+    console.print(table)
+
+
+@app.command("eval")
+def eval_cmd(
+    live: Annotated[bool, typer.Option("--live", help="Run live web + Ollama eval instead of offline suite.")] = False,
+    model: Annotated[str, typer.Option("--model")] = "qwen3.5:4b",
+    base_url: Annotated[str, typer.Option("--base-url")] = "http://localhost:11434",
+) -> None:
+    """Run the curated SimpleQA-lite benchmark suite (offline by default)."""
+    from deepzero.eval import run_live_eval, run_offline_eval
+
+    _configure_stdio()
+    console = Console()
+    results = asyncio.run(run_live_eval(model=model, base_url=base_url) if live else run_offline_eval())
+
+    table = Table(title=f"DeepZero Eval ({'LIVE' if live else 'OFFLINE'})", border_style="blue")
+    table.add_column("Case", style="bold")
+    table.add_column("Pass")
+    table.add_column("Visited", justify="right")
+    table.add_column("Nav Tok", justify="right")
+    table.add_column("Ext Tok", justify="right")
+    table.add_column("Time", justify="right")
+    table.add_column("Note", style="dim")
+
+    passed_count = 0
+    for r in results:
+        if r.passed:
+            passed_count += 1
+        table.add_row(
+            r.name,
+            "[green]PASS[/green]" if r.passed else "[red]FAIL[/red]",
+            str(r.pages_visited),
+            str(r.nav_tokens),
+            str(r.extract_tokens),
+            f"{r.elapsed_sec:.2f}s",
+            r.note,
+        )
+    console.print(table)
+    console.print(f"\nScore: [bold]{passed_count}/{len(results)}[/bold] passed (nav tokens total: 0)")
+    if passed_count < len(results):
+        raise typer.Exit(code=1)
+
+
 @cache_app.command("stats")
 def cache_stats_cmd() -> None:
-    """Show SQLite page & search cache statistics."""
+    """Show SQLite page, search, and history cache statistics."""
     async def _run() -> dict:
         async with SQLiteCache() as c:
             return await c.stats()
 
     data = asyncio.run(_run())
     Console().print(
-        f"Path: {data['path']}\nPages: {data['pages']}\nSearches: {data['searches']}\nSize: {data['size_mb']} MB"
+        f"Path: {data['path']}\nPages: {data['pages']}\nSearches: {data['searches']}\n"
+        f"History: {data['history']}\nSize: {data['size_mb']} MB"
     )
 
 

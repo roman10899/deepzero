@@ -15,7 +15,7 @@ try {
         uv run deepzero down --force-ollama
     } elseif ($ArgsList[0] -in @("up", "start", "ui", "web")) {
         uv run deepzero up @($ArgsList | Select-Object -Skip 1)
-    } elseif ($ArgsList[0] -in @("status", "chat", "doctor", "cache", "search")) {
+    } elseif ($ArgsList[0] -in @("status", "chat", "doctor", "cache", "search", "history", "eval")) {
         uv run deepzero @ArgsList
     } else {
         uv run deepzero search @ArgsList
