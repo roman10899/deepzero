@@ -84,6 +84,17 @@ class SQLiteCache:
                 )
                 """
             )
+            await self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    query TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'web',
+                    report_json TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                )
+                """
+            )
             await self._conn.commit()
         return self._conn
 
@@ -184,6 +195,41 @@ class SQLiteCache:
         )
         await conn.commit()
 
+    async def save_history(self, query: str, report_json: str, mode: str = "web") -> int:
+        """Persist a completed FinalReport JSON entry in local SQLite history."""
+        conn = await self._ensure_conn()
+        cursor = await conn.execute(
+            "INSERT INTO history (query, mode, report_json, timestamp) VALUES (?, ?, ?, ?)",
+            (query, mode, report_json, time.time()),
+        )
+        await conn.commit()
+        return int(cursor.lastrowid or 0)
+
+    async def list_history(self, limit: int = 20) -> list[dict[str, object]]:
+        """Return most recent saved research reports."""
+        conn = await self._ensure_conn()
+        async with conn.execute(
+            "SELECT id, query, mode, report_json, timestamp FROM history ORDER BY id DESC LIMIT ?",
+            (max(1, min(limit, 100)),),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        entries: list[dict[str, object]] = []
+        for row_id, query, mode, report_json, ts in rows:
+            try:
+                report = json.loads(report_json)
+            except Exception:
+                report = {}
+            entries.append(
+                {
+                    "id": int(row_id),
+                    "query": str(query),
+                    "mode": str(mode),
+                    "timestamp": float(ts),
+                    "report": report,
+                }
+            )
+        return entries
+
     async def stats(self) -> dict[str, int | float | str]:
         """Return cache counts and file size."""
         conn = await self._ensure_conn()
@@ -191,19 +237,28 @@ class SQLiteCache:
             pages = int((await c1.fetchone() or (0,))[0])
         async with conn.execute("SELECT COUNT(*) FROM search_cache") as c2:
             searches = int((await c2.fetchone() or (0,))[0])
+        async with conn.execute("SELECT COUNT(*) FROM history") as c3:
+            history = int((await c3.fetchone() or (0,))[0])
         size_mb = round(self.db_path.stat().st_size / (1024 * 1024), 2) if self.db_path.exists() else 0.0
         return {
             "path": str(self.db_path),
             "pages": pages,
             "searches": searches,
+            "history": history,
             "size_mb": size_mb,
         }
 
     async def clear(self) -> None:
-        """Delete all cached pages and search entries."""
+        """Delete all cached pages and search entries (preserving saved history)."""
         conn = await self._ensure_conn()
         await conn.execute("DELETE FROM pages")
         await conn.execute("DELETE FROM search_cache")
+        await conn.commit()
+
+    async def clear_history(self) -> None:
+        """Delete all saved report history entries."""
+        conn = await self._ensure_conn()
+        await conn.execute("DELETE FROM history")
         await conn.commit()
 
     async def close(self) -> None:

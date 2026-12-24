@@ -163,11 +163,12 @@ def extract_clean_text(html: str, url: str = "") -> str:
         fast=True,
     )
     if extracted and len(extracted.strip()) >= 180:
-        return strip_invisible_unicode(extracted.strip())
+        # Unescape trafilatura's Markdown underscore escapes (`spawn\_blocking` -> `spawn_blocking`).
+        return strip_invisible_unicode(extracted.replace(r"\_", "_").strip())
     fallback = _selectolax_main_fallback(safe_html)
     if fallback:
         return fallback
-    return strip_invisible_unicode(extracted.strip()) if extracted else ""
+    return strip_invisible_unicode(extracted.replace(r"\_", "_").strip()) if extracted else ""
 
 
 def extract_links(html: str, base_url: str, depth: int = 0) -> list[LinkCandidate]:
@@ -535,8 +536,15 @@ class HybridFetcher:
                 return 0, current_url, "", "robots_disallowed"
 
             try:
+                parsed_cur = urlparse(current_url)
+                accept_lang = (
+                    "ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.6"
+                    if parsed_cur.netloc.lower().endswith(".ru") or parsed_cur.netloc.lower().startswith("ru.")
+                    else "en-US,en;q=0.9"
+                )
                 resp = await session.get(
                     current_url,
+                    headers={"Accept-Language": accept_lang},
                     timeout=self.http_timeout,
                     allow_redirects=False,
                 )

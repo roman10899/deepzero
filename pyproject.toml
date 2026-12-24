@@ -1,6 +1,6 @@
 [project]
 name = "deepzero"
-version = "0.3.0"
+version = "0.4.0"
 description = "Ultra-token-efficient deep web navigator with zero-LLM local routing and single-shot grounded extraction."
 requires-python = ">=3.11"
 dependencies = [

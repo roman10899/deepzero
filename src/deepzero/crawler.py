@@ -222,7 +222,13 @@ class DeepZeroCrawler:
             stats.elapsed_sec = round(time.perf_counter() - t0, 3)
             return stats.model_copy()
 
+        deadline = (t0 + self.config.timeout_sec) if self.config.timeout_sec else None
+
         while True:
+            timed_out = deadline is not None and time.perf_counter() >= deadline
+            if timed_out:
+                stop_early = True
+
             while (
                 not stop_early
                 and len(pending) < self.concurrency
@@ -237,7 +243,14 @@ class DeepZeroCrawler:
             if not pending:
                 break
 
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            wait_timeout = max(0.05, deadline - time.perf_counter()) if deadline is not None else None
+            done, pending = await asyncio.wait(
+                pending,
+                timeout=wait_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done and deadline is not None and time.perf_counter() >= deadline:
+                stop_early = True
             for task in done:
                 cand, evt, chunks, outbound = task.result()
                 stats.pages_visited += 1
