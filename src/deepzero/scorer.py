@@ -23,17 +23,15 @@ _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 _NOISE_SECTION_RE = re.compile(
-    r"^(?:references|bibliography|further\s+reading|external\s+links|see\s+also|notes|"
-    r"footnotes|citations|works\s+cited|sources|acknowledgements|"
-    r"примечания|литература|ссылки|см\.?\s*также|источники|библиография|"
-    r"внешние\s+ссылки|дополнительное\s+чтение|сноски)$",
+    r"^(?:references|bibliography|notes|footnotes|works\s+cited|acknowledgements|"
+    r"примечания|литература|библиография|сноски)$",
     re.IGNORECASE,
 )
 
+# Keep ISBN/DOI/ISSN/OCLC so book, paper, and primary-source metadata chunks survive!
 _CITATION_MARKER_RE = re.compile(
     r"(?:[\^↑]\s*[a-zа-я\"']|jump\s+up\s+to:|перейти\s+к:|retrieved\s+\w+\s+\d{1,2},?\s+\d{4}|"
-    r"дата\s+обращения|archived\s+from\s+the\s+original|архивировано|\bisbn\b|\bdoi:\s*10\.|"
-    r"\bissn\b|\boclc\b|\bbibcode\b|\(ed\.\)|\(eds\.\))",
+    r"дата\s+обращения|archived\s+from\s+the\s+original|архивировано)",
     re.IGNORECASE,
 )
 _AUTHOR_YEAR_RE = re.compile(r"[A-ZА-ЯЁ][a-zа-яё\-]+,\s+[A-ZА-ЯЁ][a-zа-яё.\-]+;.*\b(19|20)\d{2}\b")

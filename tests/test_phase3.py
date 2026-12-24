@@ -15,10 +15,12 @@ from deepzero.scorer import LocalScorer
 
 
 def test_is_trap_url_guards() -> None:
-    assert is_trap_url("https://example.com/blog/2026/04/12/post") is True
+    # Bare calendar/date index is trapped, while real dated articles (/YYYY/MM/DD/slug) are kept!
+    assert is_trap_url("https://example.com/blog/2026/04/12/") is True
+    assert is_trap_url("https://example.com/blog/2026/04/12/post") is False
     assert is_trap_url("https://example.com/events/2026-04-12") is True
     assert is_trap_url("https://example.com/calendar/next") is True
-    assert is_trap_url("https://example.com/search?a=1&b=2&c=3&d=4&e=5") is True
+    assert is_trap_url("https://example.com/search?a=1&b=2&c=3&d=4&e=5&f=6&g=7") is True
     assert is_trap_url("https://example.com/a/b/a/b") is True
     assert is_trap_url("https://example.com/docs/a/a") is True
     assert is_trap_url("https://en.wikipedia.org/wiki/Special:WhatLinksHere/Python") is True

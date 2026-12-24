@@ -457,6 +457,126 @@ async def _github_repo_search_items(query: str, max_results: int = 5) -> list[Se
     return results
 
 
+async def _openalex_search_items(query: str, max_results: int = 5) -> list[SeedResult]:
+    """Free keyless OpenAlex API returning scholarly works and direct open-access PDF links."""
+    term = _simplify_query(query, max_terms=6) or query
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+            resp = await client.get(
+                "https://api.openalex.org/works",
+                params={"search": term, "per-page": min(max_results, 6), "mailto": "deepzero@example.org"},
+                headers={"User-Agent": "DeepZero/0.7 (https://github.com/roman10899/deepzero)"},
+            )
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+    except Exception:
+        return []
+
+    results: list[SeedResult] = []
+    for work in data.get("results", []) or []:
+        oa = work.get("open_access") or {}
+        oa_url = str(oa.get("oa_url") or "").strip()
+        primary = work.get("primary_location") or {}
+        landing = str(primary.get("landing_page_url") or "").strip()
+        url = oa_url or landing or str(work.get("doi") or "").strip()
+        if not url.startswith("http"):
+            continue
+        title = str(work.get("title") or "").strip()
+        year = work.get("publication_year")
+        snippet = f"OpenAlex scholarly work ({year})" if year else "OpenAlex scholarly work"
+        results.append(SeedResult(url=url, title=title, snippet=snippet, providers=["openalex"]))
+    return results
+
+
+async def _openlibrary_search_items(query: str, max_results: int = 4) -> list[SeedResult]:
+    """Free keyless OpenLibrary Search API for books, editions, ISBNs, and availability."""
+    term = _simplify_query(query, max_terms=6) or query
+    try:
+        async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as client:
+            resp = await client.get(
+                "https://openlibrary.org/search.json",
+                params={"q": term, "limit": min(max_results, 5), "fields": "key,title,author_name,first_publish_year,isbn,ebook_access"},
+                headers={"User-Agent": "DeepZero/0.7 (https://github.com/roman10899/deepzero)"},
+            )
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+    except Exception:
+        return []
+
+    results: list[SeedResult] = []
+    for doc in data.get("docs", []) or []:
+        key = str(doc.get("key") or "").strip()
+        if not key:
+            continue
+        url = f"https://openlibrary.org{key}"
+        title = str(doc.get("title") or "").strip()
+        authors = ", ".join((doc.get("author_name") or [])[:2])
+        isbn_list = doc.get("isbn") or []
+        isbn = f" ISBN:{isbn_list[0]}" if isbn_list else ""
+        access = str(doc.get("ebook_access") or "").strip()
+        snippet = f"{title} by {authors} ({doc.get('first_publish_year', '')}) access={access}{isbn}".strip()
+        results.append(SeedResult(url=url, title=title, snippet=snippet[:220], providers=["openlibrary"]))
+    return results
+
+
+async def _marginalia_search_items(query: str, max_results: int = 5) -> list[SeedResult]:
+    """Independent Marginalia search index (public rate-limited key) for indie blogs and docs."""
+    term = _simplify_query(query, max_terms=4) or query
+    try:
+        async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as client:
+            resp = await client.get(
+                "https://api2.marginalia-search.com/search",
+                params={"query": term, "count": min(max_results, 8)},
+                headers={"API-Key": "public", "User-Agent": "DeepZero/0.7"},
+            )
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+    except Exception:
+        return []
+
+    results: list[SeedResult] = []
+    for item in data.get("results", []) or []:
+        url = str(item.get("url") or "").strip()
+        if not url.startswith("http"):
+            continue
+        results.append(
+            SeedResult(
+                url=url,
+                title=str(item.get("title") or "").strip(),
+                snippet=str(item.get("description") or "").strip()[:220],
+                providers=["marginalia"],
+            )
+        )
+    return results
+
+
+def rm3_expand_query(query: str, seeds: list[SeedResult], max_extra: int = 2) -> str | None:
+    """Zero-LLM pseudo-relevance feedback (RM3-style) extracting high-signal terms from pass-1 snippets."""
+    if not seeds or max_extra <= 0:
+        return None
+    from collections import Counter
+
+    orig_tokens = {t for t in _TOKEN_RE.findall(query.lower()) if len(t) > 2}
+    tf: Counter[str] = Counter()
+    for s in seeds[:6]:
+        text = f"{s.title} {s.snippet}".lower()
+        for tok in _TOKEN_RE.findall(text):
+            if len(tok) <= 3 or tok in _STOPWORDS or tok in orig_tokens or tok.isdigit():
+                continue
+            tf[tok] += 1
+    extras = [tok for tok, cnt in tf.most_common(max_extra) if cnt >= 2]
+    if not extras:
+        return None
+    base = _simplify_query(query, max_terms=4) or query.strip()
+    return f"{base} {' '.join(extras)}"
+
+
+_BOOK_INTENT_RE = re.compile(r"\b(?:book|ebook|essay|essays|isbn|author|книга|книгу|учебник|эссе|автор)\b", re.I)
+
+
 async def _brave_html_fallback(query: str, max_results: int) -> list[str]:
     """Last-resort keyless curl_cffi fallback against Brave Search HTML."""
     try:
@@ -661,9 +781,18 @@ async def search_seeds(
 
     # Focus mode specialized free API providers.
     if mode == "academic":
-        tasks.append(("arxiv", 1.15, asyncio.create_task(_arxiv_search_items(query, max_results=5))))
+        tasks.append(("arxiv", 1.15, asyncio.create_task(_arxiv_search_items(query, max_results=6))))
+        tasks.append(("openalex", 1.10, asyncio.create_task(_openalex_search_items(query, max_results=6))))
     elif mode == "code":
-        tasks.append(("github", 1.05, asyncio.create_task(_github_repo_search_items(query, max_results=5))))
+        tasks.append(("github", 1.05, asyncio.create_task(_github_repo_search_items(query, max_results=6))))
+
+    # Expand search scope cleanly on deep runs, book intents, or broad web queries.
+    if bypass_cache or _BOOK_INTENT_RE.search(query):
+        tasks.append(("openlibrary", 0.70, asyncio.create_task(_openlibrary_search_items(query, max_results=4))))
+    if bypass_cache or mode in {"web", "docs", "code"}:
+        tasks.append(("marginalia", 0.60, asyncio.create_task(_marginalia_search_items(query, max_results=5))))
+    if bypass_cache and mode != "academic":
+        tasks.append(("openalex", 0.55, asyncio.create_task(_openalex_search_items(query, max_results=4))))
 
     # Orthogonal non-LLM fan-out for "A vs B" comparisons.
     for idx, sub_q in enumerate(expand_comparison_queries(query)):
@@ -677,7 +806,7 @@ async def search_seeds(
     batches: list[tuple[str, float, list[SeedResult]]] = []
     grace_deadline: float | None = None
     loop = asyncio.get_running_loop()
-    hard_deadline = loop.time() + (4.5 if bypass_cache else 3.5)
+    hard_deadline = loop.time() + (6.5 if bypass_cache else 4.2)
 
     while pending:
         now = loop.time()
@@ -695,7 +824,7 @@ async def search_seeds(
             if res:
                 batches.append((name, weight, res))
                 if grace_deadline is None and len(res) >= 3:
-                    grace_deadline = min(loop.time() + 1.5, hard_deadline)
+                    grace_deadline = min(loop.time() + (2.0 if bypass_cache else 1.5), hard_deadline)
 
     for leftover in pending:
         leftover.cancel()
@@ -709,10 +838,35 @@ async def search_seeds(
         if kept:
             filtered_batches.append((name, weight, kept))
 
-    fused = _fuse_and_rank_seeds(query, filtered_batches, max_results=max_results, scorer=scorer, mode=mode)
+    max_per_dom = 3 if bypass_cache else 2
+    fused = _fuse_and_rank_seeds(
+        query,
+        filtered_batches,
+        max_results=max_results,
+        max_per_domain=max_per_dom,
+        scorer=scorer,
+        mode=mode,
+    )
 
-    # Widen recall via Brave HTML fallback whenever providers returned fewer than 5 results.
-    if len(fused) < min(5, max_results):
+    # Zero-LLM RM3 pseudo-relevance feedback pass in deep mode to eliminate vocabulary mismatch.
+    if bypass_cache and fused:
+        expanded = rm3_expand_query(query, fused, max_extra=2)
+        if expanded:
+            rm3_items = await _ddg_lite_items(expanded, max_results=6)
+            rm3_kept = [it for it in rm3_items if is_html_url(it.url, allow_pdf=wants_pdf) and not _is_wiki_meta_url(it.url)]
+            if rm3_kept:
+                filtered_batches.append(("rm3_prf", 0.65, rm3_kept))
+                fused = _fuse_and_rank_seeds(
+                    query,
+                    filtered_batches,
+                    max_results=max_results,
+                    max_per_domain=max_per_dom,
+                    scorer=scorer,
+                    mode=mode,
+                )
+
+    # Widen recall via Brave HTML fallback whenever providers returned fewer than 6 results.
+    if len(fused) < min(6, max_results):
         brave_urls = await _brave_html_fallback(query, max_results)
         seen_norms = {normalize_url(s.url) for s in fused}
         for i, u in enumerate(_dedupe_filter(brave_urls, max_results, allow_pdf=wants_pdf)):

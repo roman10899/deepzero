@@ -14,6 +14,7 @@ from deepzero.fetcher import HybridFetcher
 from deepzero.frontier import SemanticFrontier
 from deepzero.models import CrawlConfig, CrawlStats, LinkCandidate, ScoredChunk, SeedResult
 from deepzero.scorer import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, LocalScorer
+from deepzero.search import has_cyrillic
 from deepzero.security import is_loopback_host, url_origin
 from urllib.parse import urlparse
 
@@ -43,6 +44,7 @@ class CrawlOutput:
     stats: CrawlStats
     visited_urls: list[str]
     events: list[CrawlEvent]
+    dropped: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _dedupe_top_chunks(chunks: list[ScoredChunk], top_k: int) -> list[ScoredChunk]:
@@ -72,6 +74,7 @@ class DeepZeroCrawler:
         min_pages_before_stop: int | None = None,
         allow_early_stop: bool = True,
         allow_pdf: bool = False,
+        explore_ratio: float = 0.0,
         min_link_score: float | None = None,
         on_event: Callable[[CrawlEvent], None] | None = None,
     ) -> None:
@@ -85,6 +88,7 @@ class DeepZeroCrawler:
         self.min_pages_before_stop = min_pages_before_stop
         self.allow_early_stop = allow_early_stop
         self.allow_pdf = allow_pdf
+        self.explore_ratio = explore_ratio
         self.min_link_score = min_link_score
         self.on_event = on_event
         self._scorer_lock = asyncio.Lock()
@@ -136,6 +140,7 @@ class DeepZeroCrawler:
             max_depth=self.config.max_depth,
             max_pages_per_domain=self.config.max_pages_per_domain,
             allow_pdf=self.allow_pdf,
+            explore_ratio=self.explore_ratio,
         )
         stats = CrawlStats(nav_tokens=0)
         all_chunks: list[ScoredChunk] = []
@@ -288,11 +293,25 @@ class DeepZeroCrawler:
                                 high_conf_domains.add(dom)
 
                     if outbound and not stop_early and cand.depth < self.config.max_depth:
-                        eligible = [
-                            link
-                            for link in outbound
-                            if frontier.can_visit_url(link.url, link.depth)
-                        ]
+                        parent_host = urlparse(evt.url).netloc.lower()
+                        parent_is_wiki = parent_host.endswith(".wikipedia.org")
+                        query_is_ru = has_cyrillic(self.config.query)
+                        eligible = []
+                        for link in outbound:
+                            if parent_is_wiki:
+                                l_host = urlparse(link.url).netloc.lower()
+                                if (
+                                    l_host.endswith(".wikipedia.org")
+                                    and l_host != parent_host
+                                    and not (query_is_ru and l_host == "ru.wikipedia.org")
+                                ):
+                                    frontier.links_discovered += 1
+                                    frontier.links_pruned += 1
+                                    frontier._record_drop(link.url, "interwiki_mirror")
+                                    frontier.seen_urls.add(normalize_url(link.url))
+                                    continue
+                            if frontier.can_visit_url(link.url, link.depth):
+                                eligible.append(link)
                         if eligible:
                             scored_links = await self._score_links_async(
                                 eligible, frontier.branch_penalties
@@ -347,9 +366,14 @@ class DeepZeroCrawler:
         else:
             top_chunks = candidate_pool[: self.config.top_k_chunks]
 
+        dropped_log: list[tuple[str, str]] = [
+            (e.url, e.error or "error") for e in events if e.status == "error"
+        ] + list(frontier.dropped_urls)
+
         return CrawlOutput(
             chunks=top_chunks,
             stats=final_stats,
             visited_urls=visited_urls,
             events=events,
+            dropped=dropped_log[:80],
         )
