@@ -1,4 +1,4 @@
-"""One-command lifecycle management for Ollama, local Web UI, and DeepZero health checks."""
+"""One-command lifecycle management for Ollama and DeepZero health checks."""
 
 from __future__ import annotations
 
@@ -267,15 +267,8 @@ def stop_ollama_processes(force_all: bool = False) -> list[str]:
 
 
 def stop_all(force_ollama: bool = False) -> list[str]:
-    """Shut down managed DeepZero Web UI and Ollama daemon cleanly."""
-    actions: list[str] = []
-    state = load_state()
-    web_pid = state.get("web_pid")
-    if isinstance(web_pid, int) and terminate_pid(web_pid):
-        actions.append(f"Stopped DeepZero Web UI (PID {web_pid}).")
-    clear_state_keys("web_pid", "web_port")
-    actions.extend(stop_ollama_processes(force_all=force_ollama))
-    return actions
+    """Shut down managed Ollama daemon cleanly."""
+    return stop_ollama_processes(force_all=force_ollama)
 
 
 def is_playwright_chromium_ready() -> bool:
@@ -309,15 +302,6 @@ def is_fastembed_cached() -> bool:
     return False
 
 
-def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
-    """Return True if TCP port is available on host."""
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.5)
-        return sock.connect_ex((host, port)) != 0
-
-
 def get_system_status(
     base_url: str = "http://localhost:11434",
     model: str = "qwen3.5:4b",
@@ -330,7 +314,6 @@ def get_system_status(
         if DEFAULT_CACHE_PATH.exists()
         else 0.0
     )
-    web_pid = state.get("web_pid")
     ollama_pid = state.get("ollama_pid")
     return {
         "ollama_binary": str(find_ollama_binary() or ""),
@@ -338,8 +321,6 @@ def get_system_status(
         "ollama_models": models or [],
         "target_model_ready": bool(models is not None and _model_matches(model, models)),
         "managed_ollama_pid": ollama_pid if is_pid_alive(ollama_pid) else None,
-        "web_pid": web_pid if is_pid_alive(web_pid) else None,
-        "web_port": state.get("web_port") if is_pid_alive(web_pid) else None,
         "playwright_chromium": is_playwright_chromium_ready(),
         "fastembed_cached": is_fastembed_cached(),
         "cache_path": str(DEFAULT_CACHE_PATH),
