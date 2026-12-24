@@ -1,12 +1,12 @@
 [project]
 name = "deepzero"
 version = "0.7.0"
-description = "Zero-token deep web search MCP & CLI for AI agents — local ONNX + BM25 routing and single-shot grounded citations."
+description = "Zero-token deep web search CLI — local ONNX + BM25 routing and single-shot grounded citations."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "roman10899" }]
-keywords = ["mcp", "web-search", "ai-agents", "cli", "ollama", "bm25", "onnx", "rag", "deep-research"]
+keywords = ["web-search", "cli", "ollama", "bm25", "onnx", "rag", "deep-research"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -33,13 +33,11 @@ dependencies = [
     "openai",
     "typer",
     "rich",
-    "mcp",
 ]
 
 [project.scripts]
 deepzero = "deepzero.cli:main"
 dz = "deepzero.cli:main"
-deepzero-mcp = "deepzero.mcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/roman10899/deepzero"

@@ -1,6 +1,6 @@
 # Contributing to DeepZero
 
-Thanks for your interest in DeepZero! Contributions are welcome — especially around retrieval recall, public API fast-paths, cross-platform installer fixes, and MCP ergonomics.
+Thanks for your interest in DeepZero! Contributions are welcome — especially around retrieval recall, public API fast-paths, cross-platform installer fixes, and CLI ergonomics.
 
 ## Core Invariants
 
