@@ -1,16 +1,17 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="DeepZero — Zero-token deep web search CLI" width="100%" />
+  <img src="assets/banner.svg" alt="DeepZero — Zero-token deep web search MCP & CLI for AI agents" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/roman10899/deepzero/actions/workflows/ci.yml"><img src="https://github.com/roman10899/deepzero/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-3776ab?logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/nav__tokens-0-10b981" alt="Nav tokens: 0" />
+  <img src="https://img.shields.io/badge/MCP-ready-22d3ee" alt="MCP Ready" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <b>DeepZero</b> searches the web, crawls 2–4 hops deep using <b>local CPU embeddings + BM25</b> (zero LLM tokens for navigation), and returns <b>programmatically verified citations</b> — as a lean terminal CLI &amp; interactive REPL.
+  <b>DeepZero</b> searches the web, crawls 2–4 hops deep using <b>local CPU embeddings + BM25</b> (zero LLM tokens for navigation), and returns <b>programmatically verified citations</b> — as a lean CLI/REPL or an MCP server for AI agents.
 </p>
 
 ---
@@ -25,11 +26,36 @@ Most open-source deep researchers burn LLM calls on every hop, require Docker st
 | **local-deep-research** | High (multi-step) | No | Ollama + multi-query loops | Long local SimpleQA runs (30s–3m) |
 | **gpt-researcher** | High (~$1.30/run) | Yes | Heavy Python pipeline | Multi-minute deep reports |
 | **deer-flow** | Very high (100k+ ctx) | Yes | LangGraph + sandboxes | Multi-agent research suites |
-| **DeepZero** | **`0`** | **No** | **Single CLI + REPL (SQLite + CPU ONNX)** | **Fast, low-token retrieval & verified citations** |
+| **DeepZero** | **`0`** | **No** | **Single CLI + MCP (SQLite + CPU ONNX)** | **Fast, low-token retrieval & verified citations** |
 
 ---
 
 ## Quick Start
+
+### 1. Plug into an AI Agent (MCP — recommended)
+
+Add `deepzero-mcp` to Claude Code, Cursor, Codex, or Antigravity:
+
+```json
+{
+  "mcpServers": {
+    "deepzero": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/deepzero", "run", "deepzero-mcp"],
+      "env": {
+        "DEEPZERO_LLM_PROVIDER": "ollama",
+        "DEEPZERO_LLM_MODEL": "qwen3.5:4b",
+        "DEEPZERO_LLM_BASE_URL": "http://localhost:11434"
+      }
+    }
+  }
+}
+```
+
+Exposes **`deep_search(query, seed_url=None, max_depth=3, max_pages=20, mode="web", timeout_sec=45.0)`** returning compact Markdown with inline `[1]` citations, verified quotes, `sources_read: N`, and explicit guardrails when zero claims verify.  
+*(If Ollama is offline, MCP cleanly falls back to returning top locally ranked chunks.)*
+
+### 2. Install the CLI (`dz`)
 
 **One-liner with `uv tool`:**
 ```bash
@@ -120,7 +146,7 @@ flowchart LR
     H --> R["2-Stage Local Scorer (CPU)<br/>potion-128M + MiniLM-L12 · RRF + MMR"]
     R -- "unvisited links (0 nav tok)" --> F
     R --> E["Single-Shot Extractor<br/>XML Fence · chunk_id · 25+ char Quote Check"]
-    E --> O["Grounded Answer + [1] Sources<br/>CLI / REPL"]
+    E --> O["Grounded Answer + [1] Sources<br/>CLI / REPL / MCP"]
 ```
 
 - **Search (`search.py`):** Cyrillic-aware routing (`ru-ru`/`us-en`), `A vs B` / `A против B` fan-out, `1.2s` grace window, RRF (`k=30`) + mirror dedupe + `max_per_domain=2`.

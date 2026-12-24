@@ -7,6 +7,7 @@ from pathlib import Path
 from deepzero.cache import SQLiteCache
 from deepzero.eval import run_offline_eval
 from deepzero.extractor import build_dedup_sources
+from deepzero.mcp_server import format_report_markdown
 from deepzero.models import CrawlStats, ExtractedItem, FinalReport
 from deepzero.search import _domain_adjustment, expand_comparison_queries
 
@@ -47,6 +48,18 @@ def test_build_dedup_sources_and_inline_citation_remapping() -> None:
     assert "[1][2]" in summary
     assert "[1][2][1]" not in summary
     assert "[3]" not in summary
+
+
+def test_mcp_markdown_includes_sources_read_and_empty_guardrail() -> None:
+    empty = FinalReport(
+        query="unknown",
+        summary="Nothing found.",
+        items=[],
+        stats=CrawlStats(pages_visited=3, nav_tokens=0, extraction_tokens=0, elapsed_sec=1.2),
+    )
+    md = format_report_markdown(empty)
+    assert "sources_read: 3" in md
+    assert "Guardrail:" in md
 
 
 async def test_sqlite_history_persistence(tmp_path: Path) -> None:

@@ -2,20 +2,6 @@
 
 All notable changes to DeepZero are documented here.
 
-## [0.7.0] - 2026-12-24
-### Added
-- Expanded keyless search indexes: OpenAlex, OpenLibrary, Marginalia + zero-LLM RM3 pseudo-relevance feedback.
-- UCB1 exploration in `SemanticFrontier` (`explore_ratio=0.18` in `/deep`).
-- Per-domain diversity cap inside `select_and_cap_chunks`, `/dropped` REPL command, `--show-dropped` CLI flag, and `Other relevant pages found` panel.
-- Foreign-language Wikipedia interwiki mirror guard.
-
-### Fixed
-- Preserved `ISBN`/`DOI`/`ISSN`/`OCLC` chunks and `Sources`/`External links`/`Further reading` sections.
-- Stopped trapping real dated articles (`/YYYY/MM/DD/slug`).
-
-### Removed
-- Removed MCP server (`mcp_server.py`, `deepzero-mcp`, `mcp` dependency) to keep DeepZero strictly a lean CLI/REPL tool.
-
 ## [0.5.0] - 2026-12-24
 ### Changed
 - **Terminal-first UX:** removed the Web UI (`webapp.py`, `up` command, `web_pid`/`web_port`) to keep DeepZero lean and focused on CLI & MCP.
