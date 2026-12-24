@@ -135,26 +135,49 @@ def select_and_cap_chunks(
     chunks: list[ScoredChunk],
     top_k: int,
     max_chars: int = MAX_CONTEXT_CHARS,
+    max_per_domain: int = 3,
 ) -> list[ScoredChunk]:
-    """Deduplicate (exact + near-dup), keep top-K by score, cap chars, and apply U-shaped ordering."""
+    """Deduplicate, enforce per-domain diversity (with overflow fill), cap chars, and U-shape order."""
     ordered = sorted(chunks, key=lambda c: c.score, reverse=True)
     selected: list[ScoredChunk] = []
+    overflow: list[ScoredChunk] = []
+    domain_counts: dict[str, int] = {}
     used_chars = 0
+
+    def _try_add(ch: ScoredChunk) -> bool:
+        nonlocal used_chars
+        if len(selected) >= top_k:
+            return False
+        if _is_near_duplicate(ch, selected):
+            return False
+        chunk_len = len(ch.text) + 38
+        if selected and used_chars + chunk_len > max_chars:
+            return False
+        if not selected and chunk_len > max_chars:
+            truncated = ch.model_copy(update={"text": ch.text[: max(max_chars - 38, 200)]})
+            selected.append(truncated)
+            used_chars += len(truncated.text) + 38
+            return False
+        selected.append(ch)
+        used_chars += chunk_len
+        return True
 
     for ch in ordered:
         if len(selected) >= top_k:
             break
-        if _is_near_duplicate(ch, selected):
+        dom = urlparse(ch.url).netloc.lower() or ch.url
+        if max_per_domain > 0 and domain_counts.get(dom, 0) >= max_per_domain:
+            overflow.append(ch)
             continue
-        chunk_len = len(ch.text) + 38
-        if selected and used_chars + chunk_len > max_chars:
+        if _try_add(ch):
+            domain_counts[dom] = domain_counts.get(dom, 0) + 1
+
+    # Fill remaining context budget from overflow if we still have room.
+    for ch in overflow:
+        if len(selected) >= top_k:
             break
-        if not selected and chunk_len > max_chars:
-            truncated = ch.model_copy(update={"text": ch.text[: max(max_chars - 38, 200)]})
-            selected.append(truncated)
-            break
-        selected.append(ch)
-        used_chars += chunk_len
+        _try_add(ch)
+
     return _order_u_shaped(selected)
 
 
@@ -399,9 +422,16 @@ def _strip_code_fence(raw: str) -> str:
 async def extract_grounded_answer(
     config: CrawlConfig,
     chunks: list[ScoredChunk],
+    max_context_chars: int = MAX_CONTEXT_CHARS,
+    max_per_domain: int = 3,
 ) -> tuple[ExtractionPayload, int]:
     """Run single-shot extraction (lean chunk_id schema + one-shot repair) and verify quotes."""
-    selected = select_and_cap_chunks(chunks, top_k=config.top_k_chunks)
+    selected = select_and_cap_chunks(
+        chunks,
+        top_k=config.top_k_chunks,
+        max_chars=max_context_chars,
+        max_per_domain=max_per_domain,
+    )
     if not selected:
         return (
             ExtractionPayload(

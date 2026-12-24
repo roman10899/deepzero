@@ -145,7 +145,30 @@ def _chunks_to_report(query: str, chunks: list[ScoredChunk], stats: CrawlStats) 
     return FinalReport(query=query, summary=summary, items=items, stats=stats)
 
 
-def _render_report(console: Console, report: FinalReport, no_llm: bool, chunks: list[ScoredChunk]) -> None:
+_LAST_DROPPED: list[tuple[str, str]] = []
+_LAST_OTHER_HITS: list[str] = []
+
+
+def _render_dropped(console: Console, dropped: list[tuple[str, str]], limit: int = 25) -> None:
+    if not dropped:
+        console.print("[dim]No dropped or errored URLs recorded yet.[/dim]")
+        return
+    table = Table(title=f"Dropped / Errored URLs (showing {min(len(dropped), limit)}/{len(dropped)})", border_style="yellow")
+    table.add_column("Reason", style="yellow", width=22)
+    table.add_column("URL")
+    for url, reason in dropped[:limit]:
+        table.add_row(escape(reason[:22]), _rich_link(url))
+    console.print(table)
+
+
+def _render_report(
+    console: Console,
+    report: FinalReport,
+    no_llm: bool,
+    chunks: list[ScoredChunk],
+    other_hits: list[str] | None = None,
+    show_dropped: bool = False,
+) -> None:
     console.print()
     console.print(Panel(escape(report.summary), title="[bold green]Answer[/bold green]", border_style="green"))
     src_id_by_url = {s.url: s.id for s in report.sources}
@@ -168,7 +191,12 @@ def _render_report(console: Console, report: FinalReport, no_llm: bool, chunks: 
     if report.sources and not no_llm:
         src_lines = "\n".join(f"[cyan][{s.id}][/cyan] {_rich_link(s.url)}" for s in report.sources)
         console.print(Panel(src_lines, title="[bold]Sources[/bold]", border_style="dim"))
+    if other_hits and not no_llm:
+        extra_lines = "\n".join(f"[dim]•[/dim] {_rich_link(u)}" for u in other_hits[:6])
+        console.print(Panel(extra_lines, title="[bold]Other relevant pages found[/bold]", border_style="dim"))
     console.print(Panel(_format_stats_bar(report.stats), border_style="blue", padding=(0, 1)))
+    if show_dropped:
+        _render_dropped(console, _LAST_DROPPED)
 
 
 async def _run_pipeline(
@@ -181,7 +209,11 @@ async def _run_pipeline(
     allow_early_stop: bool = True,
     bypass_search_cache: bool = False,
     max_seeds: int = 12,
+    explore_ratio: float = 0.0,
+    max_context_chars: int = 6_000,
+    http_timeout: tuple[float, float] = (3.5, 8.0),
 ) -> tuple[FinalReport, list[ScoredChunk]]:
+    global _LAST_DROPPED, _LAST_OTHER_HITS
     console = Console(stderr=json_output)
     t0 = time.perf_counter()
     wants_pdf = query_requests_pdf(config.query)
@@ -227,6 +259,7 @@ async def _run_pipeline(
         async with HybridFetcher(
             cache=cache_ctx,
             use_playwright_fallback=config.use_playwright_fallback,
+            http_timeout=http_timeout,
             allow_pdf=wants_pdf,
         ) as fetcher:
             if json_output:
@@ -236,6 +269,7 @@ async def _run_pipeline(
                     scorer=active_scorer,
                     allow_early_stop=allow_early_stop,
                     allow_pdf=wants_pdf,
+                    explore_ratio=explore_ratio,
                 )
                 crawl_out = await crawler.run(seeds)
             else:
@@ -254,6 +288,7 @@ async def _run_pipeline(
                         scorer=active_scorer,
                         allow_early_stop=allow_early_stop,
                         allow_pdf=wants_pdf,
+                        explore_ratio=explore_ratio,
                         on_event=on_event,
                     )
                     crawl_out = await crawler.run(seeds)
@@ -262,6 +297,7 @@ async def _run_pipeline(
         if cache_ctx is not None:
             await cache_ctx.close()
 
+    _LAST_DROPPED = list(crawl_out.dropped)
     stats = crawl_out.stats.model_copy()
     stats.nav_tokens = 0
 
@@ -271,13 +307,19 @@ async def _run_pipeline(
         report = _chunks_to_report(config.query, crawl_out.chunks, stats)
         _, sources = build_dedup_sources(report.items)
         report.sources = sources
+        _LAST_OTHER_HITS = []
         if use_cache:
             async with SQLiteCache() as hcache:
                 await hcache.save_history(config.query, report.model_dump_json(), mode=config.mode)
         return report, crawl_out.chunks
 
     try:
-        payload, extract_tokens = await extract_grounded_answer(config, crawl_out.chunks)
+        payload, extract_tokens = await extract_grounded_answer(
+            config,
+            crawl_out.chunks,
+            max_context_chars=max_context_chars,
+            max_per_domain=3,
+        )
     except Exception as exc:
         stats.elapsed_sec = round(time.perf_counter() - t0, 3)
         fallback = _chunks_to_report(config.query, crawl_out.chunks, stats)
@@ -285,9 +327,19 @@ async def _run_pipeline(
             f"LLM extraction failed ({type(exc).__name__}: {exc}). "
             f"Returning top {len(fallback.items)} locally ranked chunk(s)."
         )
+        _LAST_OTHER_HITS = []
         return fallback, crawl_out.chunks
 
     clean_summary, sources = build_dedup_sources(payload.items, summary=payload.summary)
+    cited_urls = {s.url.rstrip("/") for s in sources}
+    other_hits: list[str] = []
+    seen_other: set[str] = set()
+    for ch in crawl_out.chunks:
+        key = ch.url.rstrip("/")
+        if key not in cited_urls and key not in seen_other:
+            seen_other.add(key)
+            other_hits.append(ch.url)
+    _LAST_OTHER_HITS = other_hits[:8]
     stats.extraction_tokens = extract_tokens
     stats.elapsed_sec = round(time.perf_counter() - t0, 3)
     report = FinalReport(
@@ -327,6 +379,10 @@ def _execute_search(
     allow_early_stop: bool = True,
     bypass_search_cache: bool = False,
     max_seeds: int = 12,
+    explore_ratio: float = 0.0,
+    max_context_chars: int = 6_000,
+    http_timeout: tuple[float, float] = (3.5, 8.0),
+    show_dropped: bool = False,
 ) -> None:
     _configure_stdio()
     config = CrawlConfig(
@@ -374,6 +430,9 @@ def _execute_search(
                 allow_early_stop=allow_early_stop,
                 bypass_search_cache=bypass_search_cache,
                 max_seeds=max_seeds,
+                explore_ratio=explore_ratio,
+                max_context_chars=max_context_chars,
+                http_timeout=http_timeout,
             )
         )
     except KeyboardInterrupt:
@@ -386,7 +445,14 @@ def _execute_search(
     if json_output:
         typer.echo(json.dumps(report.model_dump(), indent=2, ensure_ascii=False))
     else:
-        _render_report(Console(), report, no_llm=effective_no_llm, chunks=chunks)
+        _render_report(
+            Console(),
+            report,
+            no_llm=effective_no_llm,
+            chunks=chunks,
+            other_hits=_LAST_OTHER_HITS,
+            show_dropped=show_dropped,
+        )
 
 
 @app.command("search")
@@ -420,6 +486,7 @@ def search_cmd(
     no_playwright: Annotated[bool, typer.Option("--no-playwright", help="Disable Playwright SPA fallback.")] = False,
     no_cache: Annotated[bool, typer.Option("--no-cache", help="Bypass SQLite cache.")] = False,
     keep_ollama: Annotated[bool, typer.Option("--keep-ollama", help="Leave auto-started Ollama running after exit.")] = False,
+    show_dropped: Annotated[bool, typer.Option("--show-dropped", help="Show pruned/errored URLs and reasons.")] = False,
 ) -> None:
     """Search, navigate deeply at zero LLM token cost, and synthesize a grounded answer."""
     _execute_search(
@@ -442,26 +509,30 @@ def search_cmd(
         no_playwright=no_playwright,
         no_cache=no_cache,
         keep_ollama=keep_ollama,
+        show_dropped=show_dropped,
     )
 
 
 @app.command("deep")
 def deep_preset_cmd(
-    query: Annotated[str, typer.Argument(help="Deep search prompt (depth=3, 15 pages, 60s budget).")],
+    query: Annotated[str, typer.Argument(help="Deep search prompt (depth=4, 20 pages, UCB1 + RM3, 75s budget).")],
     mode: Annotated[SearchMode, typer.Option("--mode", help="Focus mode.")] = "web",
     seed_url: Annotated[str | None, typer.Option("--seed-url", help="Start directly from this URL.")] = None,
     timeout_sec: Annotated[float, typer.Option("--timeout-sec", min=1.0, max=600.0)] = 60.0,
     json_output: Annotated[bool, typer.Option("--json")] = False,
     no_llm: Annotated[bool, typer.Option("--no-llm")] = False,
     keep_ollama: Annotated[bool, typer.Option("--keep-ollama")] = False,
+    show_dropped: Annotated[bool, typer.Option("--show-dropped", help="Show pruned/errored URLs and reasons.")] = False,
 ) -> None:
-    """Preset: thorough multi-hop search with auto-Ollama."""
+    """Preset: thorough multi-hop search with auto-Ollama, UCB1 exploration, RM3 expansion."""
     _execute_search(
         query=query,
         mode=mode,
         depth=4,
         max_pages=20,
         max_pages_per_domain=4,
+        top_k=18,
+        threshold=0.42,
         timeout_sec=max(timeout_sec, 75.0),
         seed_url=seed_url,
         json_output=json_output,
@@ -469,7 +540,11 @@ def deep_preset_cmd(
         keep_ollama=keep_ollama,
         allow_early_stop=False,
         bypass_search_cache=True,
-        max_seeds=18,
+        max_seeds=20,
+        explore_ratio=0.18,
+        max_context_chars=9_500,
+        http_timeout=(6.0, 12.0),
+        show_dropped=show_dropped,
     )
 
 
@@ -602,9 +677,10 @@ def _print_chat_help(console: Console) -> None:
             "[cyan]/mode <name>[/cyan]    Switch default mode: web | docs | code | academic | ru\n"
             "[cyan]/llm on|off[/cyan]     Toggle local LLM synthesis\n"
             "[cyan]/history[/cyan]        Show recent saved searches\n"
+            "[cyan]/dropped[/cyan]        Show pruned/errored URLs from the last crawl\n"
             "[cyan]/status[/cyan]         Show runtime health table\n"
             "[cyan]/help[/cyan]           Show this help\n"
-            "[cyan]exit[/cyan] / Ctrl+C   Quit and stop managed Ollama",
+            "[cyan]exit[/cyan] / [cyan]/stop[/cyan]    Quit and stop managed Ollama",
             title="[bold]DeepZero Commands[/bold]",
             border_style="dim",
         )
@@ -703,6 +779,9 @@ def chat_cmd(
             if lower == "/history":
                 _render_history_table(console, limit=10)
                 continue
+            if lower == "/dropped":
+                _render_dropped(console, _LAST_DROPPED)
+                continue
             if lower.startswith("/mode"):
                 parts = raw.split(maxsplit=1)
                 if len(parts) == 2 and parts[1].strip().lower() in _VALID_MODES:
@@ -741,6 +820,11 @@ def chat_cmd(
             run_early_stop = True
             run_bypass_search = False
             run_max_seeds = 12
+            run_explore = 0.0
+            run_max_chars = 6_000
+            run_threshold = 0.52
+            run_top_k = 12
+            run_http_timeout: tuple[float, float] = (3.5, 8.0)
 
             if lower.startswith("/fast "):
                 run_query = raw[6:].strip()
@@ -754,10 +838,15 @@ def chat_cmd(
                 run_depth = 4
                 run_pages = 20
                 run_per_domain = 4
+                run_top_k = 18
+                run_threshold = 0.42
                 run_timeout = 75.0
                 run_early_stop = False
                 run_bypass_search = True
-                run_max_seeds = 18
+                run_max_seeds = 20
+                run_explore = 0.18
+                run_max_chars = 9_500
+                run_http_timeout = (6.0, 12.0)
             elif lower.startswith("/"):
                 console.print(f"[yellow]Unknown command:[/yellow] {escape(raw.split()[0])}. Type [cyan]/help[/cyan].")
                 continue
@@ -771,6 +860,8 @@ def chat_cmd(
                 max_depth=run_depth,
                 max_pages=run_pages,
                 max_pages_per_domain=run_per_domain,
+                top_k_chunks=run_top_k,
+                chunk_threshold=run_threshold,
                 timeout_sec=run_timeout,
                 llm_model=model,
                 llm_base_url=base_url,
@@ -786,9 +877,12 @@ def chat_cmd(
                     allow_early_stop=run_early_stop,
                     bypass_search_cache=run_bypass_search,
                     max_seeds=run_max_seeds,
+                    explore_ratio=run_explore,
+                    max_context_chars=run_max_chars,
+                    http_timeout=run_http_timeout,
                 )
             )
-            _render_report(console, report, no_llm=run_no_llm, chunks=chunks)
+            _render_report(console, report, no_llm=run_no_llm, chunks=chunks, other_hits=_LAST_OTHER_HITS)
     except KeyboardInterrupt:
         console.print()
     finally:
