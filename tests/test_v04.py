@@ -39,13 +39,15 @@ def test_build_dedup_sources_and_inline_citation_remapping() -> None:
     chunk_url_map = {1: "https://docs.python.org/a", 2: "https://docs.python.org/a/", 3: "https://example.com/b"}
     summary, sources = build_dedup_sources(
         items,
-        summary="Python does X [1] and Y [2], while B does Z [3].",
+        summary="Python does X [1][3][2], while B does Z [3].",
         chunk_url_map=chunk_url_map,
     )
     assert len(sources) == 2
     assert sources[0].id == 1 and sources[0].url == "https://docs.python.org/a"
     assert sources[1].id == 2 and sources[1].url == "https://example.com/b"
-    assert "[1]" in summary and "[2]" in summary and "[3]" not in summary
+    assert "[1][2]" in summary
+    assert "[1][2][1]" not in summary
+    assert "[3]" not in summary
 
 
 def test_mcp_markdown_includes_sources_read_and_empty_guardrail() -> None:

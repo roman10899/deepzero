@@ -260,6 +260,16 @@ def build_dedup_sources(
         return ""
 
     cleaned_summary = re.sub(r"\[(\d{1,2})\]", _replace_marker, summary)
+    # Collapse duplicate citation markers inside a cluster: "[1][2][1]" -> "[1][2]".
+    def _dedup_cluster(m: re.Match[str]) -> str:
+        ids = re.findall(r"\[(\d{1,2})\]", m.group(0))
+        seen_ids: list[str] = []
+        for cid in ids:
+            if cid not in seen_ids:
+                seen_ids.append(cid)
+        return "".join(f"[{cid}]" for cid in seen_ids)
+
+    cleaned_summary = re.sub(r"(?:\[\d{1,2}\]\s*){2,}", _dedup_cluster, cleaned_summary)
     cleaned_summary = re.sub(r"\s{2,}", " ", cleaned_summary).strip()
     return cleaned_summary, sources
 
